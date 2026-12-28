@@ -69,6 +69,17 @@
     const [hb, nb] = part(b);
     return !!ha && ha === hb && !!na && na === nb;
   }
+  // Is this chapter list ({ key, url, book }) the one of the book at that address? It was read from there, or for that page (book: the list itself is at another
+  // address), or its chapters are in that page's own folder (/book/<name>, /book/<name>/chapter-1: the list's key is their folder). (ShareLists.isListOf is the same.)
+  function isListOf(ix, url) {
+    if ((ix.url && sameBookUrl(ix.url, url)) || (ix.book && sameBookUrl(ix.book, url))) return true;
+    try {
+      const u = new URL(url);
+      return u.pathname.length > 1 && ix.key === u.hostname.replace(/^www\./, "") + u.pathname.replace(/\/+$/, "");
+    } catch (e) {
+      return false;
+    }
+  }
 
   function putProfiles(next, body) {
     // Translation profiles (docs/PROFILES.md), the settings' part of them: a prompt saved in the playground (or written in Settings), which the library's page translates chapters with;
@@ -683,12 +694,62 @@
       }
       if (!chapters.length) throw httpError(400, "no valid chapters in the list");
       chapters.sort((a, b) => a[0] - b[0]);
-      const next = { key, source: clean(body.source, 50), url: /^https:\/\//.test(clean(body.url, 500)) ? clean(body.url, 500) : "", chapters };
       const cur = S.chapterIndex[key];
+      // the chapters found between the list's (addFoundChapter) stay, put in again after theirs, until the site's own list has them
+      const found = ((cur && cur.found) || []).filter((f) => !seen.has(f.url));
+      // (book: the book's page the list was read for; a list read again from one of its chapters does not say it, and the one known stays)
+      const book = /^https:\/\//.test(clean(body.book, 500)) ? clean(body.book, 500) : (cur && cur.book) || "";
+      const next = { key, source: clean(body.source, 50), url: /^https:\/\//.test(clean(body.url, 500)) ? clean(body.url, 500) : "", ...(book ? { book } : {}), chapters: withFound(chapters, found), ...(found.length ? { base: chapters, found } : {}) };
       if (cur && JSON.stringify(Object.assign({}, cur, { updatedAt: 0 })) === JSON.stringify(Object.assign({}, next, { updatedAt: 0 }))) return { changed: false, count: chapters.length };
       S.chapterIndex[key] = Object.assign(next, { updatedAt: now() });
       changed({ kind: "chapterIndex", id: key });
       return { changed: true, count: chapters.length };
+    }
+
+    // A list with the chapters found between its own put in after the one each came after (a found one after another found one too), and the chapters
+    // after each numbered on by one, the "Chapter N" of their titles with them (the library shows a chapter by its place in the list)
+    function withFound(list, found) {
+      if (!found || !found.length) return list;
+      const have = new Set(list.map((c) => c[2]));
+      const after = new Map();
+      for (const f of found) if (!have.has(f.url)) (after.get(f.after) || after.set(f.after, []).get(f.after)).push(f);
+      const out = [];
+      let shift = 0;
+      const put = (url, n) => {
+        for (const f of after.get(url) || []) {
+          if (have.has(f.url)) continue;
+          have.add(f.url);
+          shift++;
+          const m = n + 1;
+          const body = String(f.title || "").replace(/^chapter\s*\d+\s*[:\uff1a.\-\u2013\u2014]?\s*/i, "").trim();
+          out.push([m, "Chapter " + m + (body ? ": " + body : ""), f.url, f.title || ""]);
+          n = put(f.url, m);
+        }
+        return n;
+      };
+      for (const row of list) {
+        const n = row[0] + shift;
+        out.push(shift ? [n, String(row[1]).replace(/^Chapter \d+\b/, "Chapter " + n), row[2], row[3]] : row);
+        put(row[2], n);
+      }
+      return out.slice(0, MAX_CHAPTERS);
+    }
+    // A chapter the site's list does not have, found by the extension between two that it has (the next link of the one before it leads to a page whose
+    // heading says a number the list skips: 3 -> [4] -> 5). Kept with the list (found), and in it after that chapter. { key, after, url, title }
+    function addFoundChapter(body) {
+      const key = clean(body.key, 300);
+      const cur = S.chapterIndex[key];
+      if (!cur) throw httpError(404, "no chapter list for that novel");
+      const after = clean(body.after, 500);
+      const url = clean(body.url, 500);
+      if (!/^https:\/\//.test(url) || !after) throw httpError(400, "after and url are required");
+      const base = cur.base || cur.chapters;
+      if (base.some((c) => c[2] === url)) return { changed: false, count: cur.chapters.length };
+      if (!cur.chapters.some((c) => c[2] === after)) throw httpError(400, "that chapter is not in the list");
+      const found = (cur.found || []).filter((f) => f.url !== url).concat([{ after, url, title: clean(body.title, 300) }]).slice(-500);
+      S.chapterIndex[key] = Object.assign({}, cur, { base, found, chapters: withFound(base, found), updatedAt: now() });
+      changed({ kind: "chapterIndex", id: key });
+      return { changed: true, count: S.chapterIndex[key].chapters.length };
     }
 
     // ---- novels merged or split by hand ----
@@ -871,13 +932,14 @@
         if (method === "PUT") return saveSettings(json());
       }
 
+      if (parts[1] === "chapter-index" && parts[2] === "found" && method === "POST") return addFoundChapter(json());
       if (parts[1] === "chapter-index") {
         // ?key=a,b limits the answer to those novels (a full list is tens of KB per novel).
         if (method === "GET") {
           const only = (q("key") || "").split(",").map((k) => k.trim()).filter(Boolean);
           const all = Object.values(S.chapterIndex);
-          const byUrl = q("url"); // ?url=<list page address>: the list that was read from that page, or from another page of the same book
-          if (byUrl) return { indexes: all.filter((i) => i.url && sameBookUrl(i.url, byUrl)) };
+          const byUrl = q("url"); // ?url=<list page address, or the book's page>: the list that was read from that page, or for it, or from another page of the same book
+          if (byUrl) return { indexes: all.filter((i) => isListOf(i, byUrl)) };
           return { indexes: only.length ? all.filter((i) => only.includes(i.key)) : all };
         }
         if (method === "PUT") return saveChapterIndex(json());

@@ -42,7 +42,7 @@ const selectors = { c1: 'meta[property="og:image"]', c2: "h1.title", c3: "a.auth
 (async () => {
   reply = answer({ title: "c2", author: "c3", description: "c4", cover: "c1", genre: "c5" });
   let r = await detect(candidates, { host: "example.com", title: "Reverend Insanity read online" });
-  assert.deepStrictEqual(r, { picks: { title: "c2", author: "c3", description: "c4", cover: "c1", genre: "c5", chapterList: null, pager: null, next: null, prev: null, listOrder: null } }, "what Gemini left out is null");
+  assert.deepStrictEqual(r, { picks: { title: "c2", author: "c3", description: "c4", cover: "c1", genre: "c5", chapterList: null, pager: null, next: null, prev: null, listOrder: null, chapterCount: null, fullList: null } }, "what Gemini left out is null");
   const prompt = sent.body.contents[0].parts[0].text;
   assert.ok(prompt.includes("example.com") && prompt.includes(JSON.stringify(candidates)), "the site and the candidates go in");
   assert.ok(/ids only/.test(prompt) && /Never invent an id/.test(prompt), "it is asked for ids, not selectors");
@@ -55,12 +55,21 @@ const selectors = { c1: 'meta[property="og:image"]', c2: "h1.title", c3: "a.auth
 
   reply = answer({ title: "c2", author: null, description: "c99", cover: 7, genre: "" });
   r = await detect(candidates, {});
-  assert.deepStrictEqual(r.picks, { title: "c2", author: null, description: null, cover: null, genre: null, chapterList: null, pager: null, next: null, prev: null, listOrder: null }, "null, an id that is not on the page, a number and a blank are no answer");
+  assert.deepStrictEqual(r.picks, { title: "c2", author: null, description: null, cover: null, genre: null, chapterList: null, pager: null, next: null, prev: null, listOrder: null, chapterCount: null, fullList: null }, "null, an id that is not on the page, a number and a blank are no answer");
   reply = answer({ chapterList: "c7", pager: "c12", next: "c10", prev: "c11", listOrder: "desc" });
   r = await detect(candidates, {});
   assert.deepStrictEqual([r.picks.chapterList, r.picks.pager, r.picks.next, r.picks.prev, r.picks.listOrder], ["c7", "c12", "c10", "c11", "desc"], "the chapter list, its pagination bar, the links, and which way the list runs");
   reply = answer({ listOrder: "sideways" });
   assert.strictEqual((await detect(candidates, {})).picks.listOrder, null, "an order that is not asc or desc is no answer");
+  // how many chapters the page says there are, and the page that lists them all when this one lists only some (novelnice.com: "Chapters (1,432)", "Full index")
+  assert.ok(/chapterCount/.test(prompt) && /fullList/.test(prompt), "it is asked how many chapters the page says there are, and for the page with all of them");
+  assert.deepStrictEqual([sent.body.generationConfig.responseSchema.properties.chapterCount.type, sent.body.generationConfig.responseSchema.properties.fullList.nullable], ["integer", true]);
+  reply = answer({ chapterCount: 1432, fullList: "c3" });
+  r = await detect(candidates, {});
+  assert.deepStrictEqual([r.picks.chapterCount, r.picks.fullList], [1432, "c3"], "a count, and a candidate with an address");
+  reply = answer({ chapterCount: "many", fullList: "c2" });
+  r = await detect(candidates, {});
+  assert.deepStrictEqual([r.picks.chapterCount, r.picks.fullList], [null, null], "a count that is no number, and a candidate that leads nowhere, are no answer");
 
   reply = { ok: false, status: 429, json: { error: { message: "quota exceeded" } } };
   assert.deepStrictEqual(await detect(candidates, {}), { error: "quota exceeded" }, "Gemini's own reason");
@@ -235,6 +244,13 @@ const selectors = { c1: 'meta[property="og:image"]', c2: "h1.title", c3: "a.auth
   const novelData = { id: 14402, slug, title: "The Heroes", chapter_count: 202, comment_count: 4, genres: [{ slug: "action", name: "Action" }, { slug: "drama", name: "Drama" }], chapters_head: newest(202, 10), chapters_tail: newest(10, 10).reverse() };
   dl = D.listFromData(novelData, site + "/api/novels/" + slug, shownList.slice(0, 10));
   assert.deepStrictEqual([dl.partial, dl.shown, dl.count, dl.json.count], [true, 10, 202, undefined], "ten of 202, and no way to ask for more: partial");
+  // a name in two fields, that the page shows as one (novelnice.com): both, in the page's order; a field that says the same for all of them (an uploader) is none
+  const twofold = (extra) => Array.from({ length: 12 }, (_, i) => ({ number: 102 - i, title: "Chapter " + (102 - i), titleExtend: "The " + "abcdefghijkl"[i].repeat(4) + " road", by: "One Team", ...extra }));
+  const rowsAs = (of) => twofold().map((c) => ({ url: bookUrl + "/" + c.number, text: of(c) }));
+  const dataAs = (of) => D.listFromData({ items: twofold(), total: 202 }, site + "/api/novels/" + slug + "/chapters?order=desc&limit=100&offset=100", rowsAs(of));
+  assert.strictEqual(dataAs((c) => c.title + c.titleExtend + "Dec 2, 2020").json.title, "{title} {titleExtend}");
+  assert.strictEqual(dataAs((c) => c.title + " " + c.by).json.title, "title");
+  assert.strictEqual(dataAs((c) => c.title).json.title, "title");
   assert.strictEqual(D.listFromData({ items: [{ name: "Action" }, { name: "Drama" }, { name: "Fantasy" }] }, listUrl0, shownList), null, "data that is not the list the page shows is no list");
   assert.strictEqual(D.listFromData(listData, listUrl0, []), null, "(nothing shown, nothing to match)");
 
@@ -340,7 +356,7 @@ const selectors = { c1: 'meta[property="og:image"]', c2: "h1.title", c3: "a.auth
   paidBy = "key";
   modelSays = { text: 'Here you go:\n```json\n{"title":"c2","author":null,"description":"c4","cover":"c1","genre":"c5","chapterList":"c7","pager":"c99","next":null,"prev":null,"listOrder":"desc"}\n```' };
   r = await detect2(candidates, { host: "example.com", title: "Reverend Insanity" });
-  assert.deepStrictEqual(r.picks, { title: "c2", author: null, description: "c4", cover: "c1", genre: "c5", chapterList: "c7", pager: null, next: null, prev: null, listOrder: "desc" }, "the JSON in the model's words, an id that is not on the page dropped");
+  assert.deepStrictEqual(r.picks, { title: "c2", author: null, description: "c4", cover: "c1", genre: "c5", chapterList: "c7", pager: null, next: null, prev: null, listOrder: "desc", chapterCount: null, fullList: null }, "the JSON in the model's words, an id that is not on the page dropped");
   assert.ok(asked.includes(JSON.stringify(candidates)) && /JSON object only/.test(asked), "the candidates go in, and it is asked for JSON");
   paidBy = "tickets";
   modelSays = { text: "not an answer" };
@@ -348,6 +364,14 @@ const selectors = { c1: 'meta[property="og:image"]', c2: "h1.title", c3: "a.auth
   modelSays = { error: "No tickets left" };
   assert.deepStrictEqual(await detect2(candidates, {}), { error: "No tickets left" }, "the reason why it could not be paid");
 
+  // chapters whose addresses are numbers (/book/7.html) are not the pages of their own list; a bar of pages in the list's box is one
+  {
+    const a = Array.from({ length: 12 }, (_, i) => ({ n: i })), bar = [{ n: "p2" }, { n: "p3" }];
+    const cands = [{ id: "c1", kind: "list", count: 12, first: ["Chapter 1"], last: ["Chapter 12"], hrefs: ["/book/1.html"] }, { id: "c2", kind: "pager", pages: 12, texts: ["Chapter 2"], hrefs: ["/book/2.html"] }];
+    const docOf = (m) => ({ querySelectorAll: (s) => m[s] || [], querySelector: () => null, title: "" });
+    assert.ok(!D.guessPicks(cands, { c1: "ul a", c2: "ul.x a" }, docOf({ "ul a": a, "ul.x a": a }), {}).pager, "the chapters themselves");
+    assert.strictEqual(D.guessPicks(cands, { c1: "ul a", c2: "ul.x a" }, docOf({ "ul a": [...a, ...bar], "ul.x a": bar }), {}).pager, "c2", "a bar of pages beside them");
+  }
   // no Gemini (no key, no answer): a book's page with no metadata still gives its title, cover, synopsis and genres (wfwf532.com), so Import to library has a title to wait for
   const wolf = [
     { id: "c1", kind: "list", tag: "div", count: 96, first: ["96화", "95화", "94화"], last: ["2화", "1화"], hrefs: ["/view?toon=1&num=96", "/view?toon=1&num=1"] },

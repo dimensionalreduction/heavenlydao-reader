@@ -425,7 +425,18 @@
     // (a list of chapters says a number somewhere, in its entries or their addresses; a list of genres or sort tabs says none)
     const numbered = (c) => (c.first || []).concat(c.last || []).some((t) => /\d/.test(t)) || (c.hrefs || []).some((h) => /\d/.test(h));
     const lists = candidates.filter((c) => c.kind === "list" && c.count >= 5 && !c.partial && !scattered(c) && !nowhere(c) && numbered(c)).sort((a, b) => score(b) - score(a));
-    const pagers = candidates.filter((c) => c.kind === "pager").sort((a, b) => b.pages - a.pages);
+    // (chapters at /book/7.html look like a bar of page links: links that are the list's own, half of it or more, are its chapters)
+    const chaptersOf = (c) => {
+      if (!lists[0] || !selectors || !doc || !doc.querySelectorAll) return false;
+      try {
+        const own = new Set(doc.querySelectorAll(selectors[lists[0].id]));
+        const links = [...doc.querySelectorAll(selectors[c.id])];
+        return links.length > 0 && links.length >= own.size / 2 && links.every((a) => own.has(a));
+      } catch (e) {
+        return false;
+      }
+    };
+    const pagers = candidates.filter((c) => c.kind === "pager" && !chaptersOf(c)).sort((a, b) => b.pages - a.pages);
     const picks = {};
     if (lists[0]) picks.chapterList = lists[0].id;
     if (lists[0] && pagers[0]) picks.pager = pagers[0].id;
@@ -485,28 +496,160 @@
     return null;
   }
 
+  // How many chapters the page says the book has ("Chapters (1,432)", "1,432 Chapters", "Total chapters: 1432", "共1432章"), from short texts: those around the list
+  // first (`near`, one of its links, and the boxes it is in: the nearest that says any, when all it says is one number), else the whole page when every such text
+  // on it says the same number. 0 when it says none, or more than one. (chapters, in the plural: "Chapter 1432" is one chapter's name, and every link of a list
+  // says one; not a text inside a link, or beside a link to another book: a box of other books, novelping.com's "1,420 chapters", "447 chapters" ...). `bookPath`:
+  // the part of an address the book's own pages share (/read/<book>/), what a link to another book is not under.
+  const COUNT_SAID = [/^(?:total\s*chapters?|chapters|episodes)\s*[:：(（]?\s*(\d[\d,.\s]*\d|\d)\s*[)）]?$/i, /^(\d[\d,.\s]*\d|\d)\s*(?:chapters|episodes)$/i, /^共\s*(\d+)\s*[章话話]$/];
+  const pathOfHref = (h) => {
+    const v = String(h || "").trim();
+    if (/^https?:\/\//i.test(v)) {
+      try {
+        return new URL(v).pathname;
+      } catch (e) {
+        return "";
+      }
+    }
+    return v.startsWith("/") ? v.split(/[?#]/)[0] : "";
+  };
+  function statedCount(doc, near, bookPath) {
+    const elsewhere = (el) => !!bookPath && [...el.querySelectorAll("a[href]")].some((a) => { const p = pathOfHref(a.getAttribute("href")); return !!p && p !== "/" && !p.startsWith(bookPath); });
+    const said = (root) => {
+      const out = [];
+      for (const el of root.querySelectorAll("h1, h2, h3, h4, h5, h6, span, div, p, li, strong, b, small, dd, dt, td")) {
+        const t = clean(el.textContent);
+        if (!t || t.length > 40 || el.closest("a") || (el.parentElement && elsewhere(el.parentElement))) continue;
+        for (const re of COUNT_SAID) {
+          const m = re.exec(t);
+          if (!m) continue;
+          const n = Number(m[1].replace(/[,.\s]/g, ""));
+          if (n > 0 && n < 100000) out.push(n);
+          break;
+        }
+      }
+      return out;
+    };
+    for (let n = near && near.parentElement, depth = 0; n && n !== doc.body && n !== doc.documentElement && depth < 5; n = n.parentElement, depth++) {
+      const got = new Set(said(n));
+      if (got.size) return got.size === 1 ? [...got][0] : 0;
+    }
+    const all = new Set(said(doc.body || doc.documentElement));
+    return all.size === 1 ? [...all][0] : 0;
+  }
+
+  // A list that holds only part of the book's chapters (novelnice.com's book page: the latest 50 of 1,432, the others behind its script's buttons). Said by the
+  // page (statedCount, or the AI that read it: `said`), or by the chapters' own numbers, the lowest of them above how many there are. A list with a bar of pages
+  // is not asked. { count, total, low, later } or null; `later`: it does not start at the book's beginning, and taken for the whole list its chapter 1383 would be
+  // the library's chapter 1 (the library numbers chapters by their place in the list), so it is never kept as the list.
+  function partOfList(selector, said, doc = document) {
+    let links = [];
+    try {
+      links = [...doc.querySelectorAll(selector)];
+    } catch (e) {
+      return null;
+    }
+    const count = new Set(links.map((a) => a.getAttribute("href"))).size;
+    if (!count) return null;
+    // (the path the chapters' addresses share, up to its last /: the book's own part of the site)
+    const paths = links.map((a) => pathOfHref(a.getAttribute("href"))).filter(Boolean);
+    let bookPath = paths.length >= 2 ? paths.reduce((x, y) => { let i = 0; while (i < x.length && x[i] === y[i]) i++; return x.slice(0, i); }) : "";
+    bookPath = bookPath.slice(0, bookPath.lastIndexOf("/") + 1);
+    const total = Math.max(statedCount(doc, links[0], bookPath.length > 1 ? bookPath : ""), Number.isInteger(said) && said > 0 ? said : 0);
+    // (a chapter's number: the first number of its text that its address says too, not a date or a volume beside it)
+    const nums = links.map((a) => {
+      const inHref = (String(a.getAttribute("href") || "").match(/\d+/g) || []).map(Number);
+      const n = (clean(a.textContent).match(/\d+/g) || []).map(Number).find((x) => inHref.includes(x));
+      return n === undefined ? null : n;
+    }).filter((n) => n !== null);
+    const low = nums.length >= 5 && nums.length >= links.length * 0.7 ? Math.min(...nums) : 0;
+    const later = low >= 10 && low > count;
+    return later || total >= count * 1.5 + 5 ? { count, total, low, later } : null;
+  }
+
   // The parts of a chapter link that are not its title (the date, in a small element or a time): selectors for them, or "" when there are none. Looked for in
   // the first few entries: a child element with a short text that looks like a date or an age ("Aug 7, 2025", "3 days ago") and is not all of the link's text;
   // or the entry's number in an element of its own when the rest of the text says it too (novelfire.net: <span class="chapter-no">1</span> before
   // "Chapter 1: The Black Hole", which came out "1Chapter 1: The Black Hole"; a title with no number keeps it)
-  const DATEY = /\b\d{4}\b|\bago\b|\d+\s*(?:day|hour|minute|min|week|month|year)s?\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|天前|小时前|分钟前|前$/i;
+  const DATEY = /\b\d{4}\b|\bago\b|\d+\s*(?:day|hour|minute|min|week|month|year)s?\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|天前|小时前|分钟前|前$|(?:^|\s)назад$|^(?:вчера|сегодня)|^hace\s+\d|\d\s+\S+\s+atrás$|^il y a\s+\d|^vor\s+\d|\blalu$|\strước$|\d\s*(?:초|분|시간|일|주|개월|달|년)\s*전$/i;
   const numberSaidAgain = (t, whole) => {
     const n = /^(\d{1,5})\.?$/.exec(t);
     return !!n && new RegExp("(^|\\D)0*" + Number(n[1]) + "(\\D|$)").test(whole.replace(t, " "));
   };
+  // (a part counts when nearly every row's is one: a chapter named "2012" is not a date for that; and never one that says the chapter's number, "Chapter 1234")
+  const CHAPTERISH = /(?:chapter|chap|ch|episode|ep|vol(?:ume)?)\b\.?\s*\d|(?:глава|том|chapitre|cap[ií]tulo|kapitel|chương|bab)\.?\s*\d|\d\s*[화회]|第\s*[\d一二三四五六七八九十百千零〇两]+/i;
+  // The same words in every row are no name either ("Last Read", which the page's script hides: weebcentral.com), but for "Chapter" beside its number, or the season.
+  const NAME_WORD = /^(?:chapter|chap|ch|episode|ep|no|part|book|act|arc|volume|vol|season|s)\b\.?\s*\d*$|^(?:глава|том|chapitre|cap[ií]tulo|kapitel|chương|bab)\.?\s*\d*$|^第|[话話章回集]$/i;
   function titleDropFor(entries) {
-    const parts = new Set();
-    for (const a of entries.slice(0, 5)) {
+    const parts = new Map(); // a part's selector -> { n: the rows with words in it, not: those that are no date, said: its words }
+    for (const a of entries.slice(0, 12)) {
       const whole = clean(a.textContent);
+      const here = new Map();
       for (const e of a.querySelectorAll("*")) {
         const t = clean(e.textContent);
-        if (!t || t.length > 30 || t === whole || !(DATEY.test(t) || numberSaidAgain(t, whole))) continue;
+        if (!t || t === whole) continue;
         const name = e.tagName.toLowerCase() + stableClasses(e).map((c) => "." + escapeCss(c)).join("");
         if (/^(i|svg|span|div|b|strong|em)$/.test(name)) continue; // (a bare tag could take the title with it)
-        parts.add(name);
+        const extra = t.length <= 30 && (DATEY.test(t) || numberSaidAgain(t, whole)) && !CHAPTERISH.test(t);
+        const was = here.get(name);
+        here.set(name, { extra: extra && !(was && !was.extra), t: (was ? was.t + " " : "") + t, el: e });
+      }
+      for (const [name, x] of here) {
+        const p = parts.get(name) || { n: 0, not: 0, said: new Set(), el: x.el };
+        p.n++;
+        if (!x.extra) p.not++;
+        p.said.add(x.t);
+        parts.set(name, p);
       }
     }
-    return parts.size >= 1 && parts.size <= 3 ? [...parts].join(", ") : "";
+    const same = (p) => p.n >= 5 && p.said.size === 1 && !NAME_WORD.test([...p.said][0]) && !CHAPTERISH.test([...p.said][0]);
+    let found = [...parts].filter(([, p]) => p.not <= p.n * 0.2 || same(p)).map(([name]) => name);
+    // (one inside another goes with it)
+    const inside = (name) => { const up = parts.get(name).el.parentElement; return found.some((n) => { try { return n !== name && up && up.closest && !!up.closest(n); } catch (e) { return false; } }); };
+    found = found.filter((name) => !inside(name));
+    return found.length >= 1 && found.length <= 3 ? found.join(", ") : "";
+  }
+
+  // The parts of a chapter's link that are its name, where the link holds much else and leaving parts out (drop, titleDropFor) is not enough: a menu, votes, the group,
+  // the date, the whole row twice for a phone (mangataro.org: "Mark as read Ch. 256 1 4 days ago"). Selectors for them, or "" when there is no telling. Each kind of
+  // part (its element's classes) is looked at over many rows: one says which chapter it is; one is a name of the chapter's own, words that differ from row to row;
+  // anything else (a date, a number, the same few words again and again) is no name.
+  const NO_NAME = /^(?:n\/a|none|null|undefined|untitled|no (?:title|name)|[-–—.\s]*)$/i; // (the same as user-rules.js nameIn's)
+  function titleInFor(entries, drop) {
+    const step = Math.max(1, Math.floor(entries.length / 60));
+    const rows = entries.filter((_, i) => i % step === 0).slice(0, 80);
+    if (rows.length < 3) return "";
+    const matches = (e, sel) => { try { return !!sel && !!e.closest(sel); } catch (x) { return false; } };
+    const kinds = new Map(); // the part's selector -> its words in each row that has it
+    for (const a of rows) {
+      const here = new Map();
+      const walk = (n, sig) => {
+        for (const k of n.childNodes) {
+          if (k.nodeType === 3) {
+            const t = clean(k.textContent);
+            if (t) here.set(sig, here.has(sig) && here.get(sig) !== t ? here.get(sig) + " " + t : t);
+          } else if (k.nodeType === 1 && !/^(?:SVG|STYLE|SCRIPT|TEMPLATE)$/i.test(k.tagName) && !matches(k, drop)) {
+            const own = stableClasses(k);
+            walk(k, own.length ? k.tagName.toLowerCase() + own.map((c) => "." + escapeCss(c)).join("") : /^(?:BUTTON|TIME)$/i.test(k.tagName) ? k.tagName.toLowerCase() : sig);
+          }
+        }
+      };
+      walk(a, "");
+      for (const [sig, t] of here) kinds.set(sig, [...(kinds.get(sig) || []), t]);
+    }
+    const share = (list, test) => list.filter(test).length / list.length;
+    const words = (t) => /\p{L}{2}/u.test(t);
+    const chapterly = [...kinds].filter(([, l]) => l.length >= rows.length * 0.95 && share(l, (t) => CHAPTERISH.test(t) && t.length <= 200) >= 0.95).map(([s]) => s);
+    if (chapterly.length !== 1 || !chapterly[0]) return "";
+    // (what stands there when a chapter has no name of its own is none: "N/A" in most rows)
+    const isName = ([sig, all, l = all.filter((t) => !NO_NAME.test(t))]) => l.length > 0 && !/^(?:button|time)\b/.test(sig) && share(l, words) >= 0.8 && share(l, (t) => DATEY.test(t) && t.length <= 30) < 0.5 && new Set(l).size >= Math.max(l.length * 0.6, 1);
+    const others = [...kinds].filter(([s]) => s !== chapterly[0]);
+    // (words of a row that no part of its own holds: they cannot be told from the name)
+    if (others.some(([s, l]) => !s && l.some(words))) return "";
+    // (one row alone with a kind of part says nothing: kept, a name lost is worse than a word too many)
+    const names = others.filter(isName).map(([s]) => s);
+    if (others.length === names.length) return "";
+    return [chapterly[0], ...names.slice(0, 5)].join(", ");
   }
 
   // What was found, as the parts of a rule: { book: { title, ... }, toc: { list, reverse? }, nav: { next, prev } } (a part with nothing found is left out).
@@ -519,7 +662,7 @@
     if (book.title && extras && extras.bookTitleDrop) book.titleDrop = extras.bookTitleDrop; // (a badge inside the title, left out of it)
     if (Object.keys(book).length) parts.book = book;
     if (found.chapterList) {
-      parts.toc = { list: found.chapterList, ...(order === "desc" ? { reverse: true } : order === "asc" ? { reverse: false } : {}), pages: found.pager ? { kind: "numbered", selector: found.pager } : null, titleDrop: (extras && extras.titleDrop) || null };
+      parts.toc = { list: found.chapterList, ...(order === "desc" ? { reverse: true } : order === "asc" ? { reverse: false } : {}), pages: found.pager ? { kind: "numbered", selector: found.pager } : extras && extras.nextPages ? { kind: "next", selector: extras.nextPages } : null, titleDrop: (extras && extras.titleDrop) || null };
       if (extras && "listUrl" in extras) parts.toc.listUrl = extras.listUrl || null; // (tried and none: an older one is dropped)
       if (extras && extras.post && parts.toc.listUrl) parts.toc.post = true; // (its address asked with a POST, as the page's script asks it)
     }
@@ -564,14 +707,20 @@
 
   // The arrays of objects in a piece of data: [{ path, items, parent, parentPath }] (path as a rule names it: "data.chapters", "" for the data itself; parent:
   // the object that holds the array).
-  function arraysIn(data, path = "", parent = null, parentPath = "", depth = 0, out = []) {
+  // (wild: the data is a page's own, one level of it may be named for this book, or by numbers: "*" in the path)
+  function arraysIn(data, path = "", parent = null, parentPath = "", depth = 0, out = [], wild = false) {
     if (Array.isArray(data)) {
       const objects = data.filter((x) => x && typeof x === "object" && !Array.isArray(x)).length;
-      if (data.length >= 2 && objects >= data.length * 0.9) out.push({ path, items: data, parent, parentPath });
+      // (... or of names alone, novelarchive.st's chapter_names: a chapter's address is its place in the list)
+      const names = data.filter((x) => typeof x === "string" && x.trim()).length;
+      if (data.length >= 2 && (objects >= data.length * 0.9 || names >= data.length * 0.9)) out.push({ path, items: data, parent, parentPath });
       return out;
     }
-    if (data && typeof data === "object" && depth < 5) {
-      for (const [k, v] of Object.entries(data)) if (v && typeof v === "object" && KEY.test(k)) arraysIn(v, path ? path + "." + k : k, data, path, depth + 1, out);
+    if (data && typeof data === "object" && depth < (wild ? 9 : 5)) {
+      for (const [k0, v] of Object.entries(data)) {
+        const k = wild && (!KEY.test(k0) || /\d{3,}|[-_:/.$]\d|^\$/.test(k0)) ? "*" : k0;
+        if (v && typeof v === "object" && (k === "*" || KEY.test(k))) arraysIn(v, path ? path + "." + k : k, data, path, depth + 1, out, wild);
+      }
     }
     return out;
   }
@@ -580,7 +729,7 @@
   function fieldsOf(item) {
     const out = [];
     for (const [k, v] of Object.entries(item && typeof item === "object" ? item : {})) {
-      if (!KEY.test(k)) continue;
+      if (!KEY.test(k) && k !== "#") continue; // ("#": the item's place in its list, UserRules.rowsOf)
       if (typeof v === "string" || typeof v === "number") out.push([k, String(v)]);
       else if (v && typeof v === "object" && !Array.isArray(v)) {
         for (const [k2, v2] of Object.entries(v)) if (KEY.test(k2) && (typeof v2 === "string" || typeof v2 === "number")) out.push([k + "." + k2, String(v2)]);
@@ -609,17 +758,91 @@
   const LIMIT = /^(limit|size|per_?page|page_?size|count|take|max)$/i;
   const sameAddress = (a, b) => String(a).split("#")[0].replace(/\/+$/, "") === String(b).split("#")[0].replace(/\/+$/, "");
 
+  // The field of the data whose words the page's entries have in them, most of them: the chapter's title, or its number when nothing else is said
+  function titleSaid(pairs) {
+    const some = pairs.length > 60 ? pairs.filter((_, i) => i % Math.ceil(pairs.length / 60) === 0) : pairs;
+    let best = "", most = 0;
+    for (const [f] of fieldsOf(some[0].item)) {
+      if (f === "#") continue;
+      let said = 0, all = 0;
+      for (const p of some) {
+        const words = norm(Rules.jsonAt(p.item, f)).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+        const text = norm(p.entry.text);
+        all += words.length;
+        said += words.filter((w) => text.includes(w)).length;
+      }
+      if (all && said >= all * 0.6 && said > most) {
+        most = said;
+        best = f;
+      }
+    }
+    return best;
+  }
+
+  // A list with its chapters more than once, one for each group that uploads them (atsu.moe: 1,080 for 184 chapters): the field that says whose each is, one that
+  // differs between the uploads of a chapter and says few things in all; "" when the list is not such a one
+  // A name in two fields of the data that the page shows as one ("Chapter 1382", "Home Ground Advantage": novelnice.com): "{title} {titleExtend}"; else the field alone
+  function nameOfTwo(pairs, field) {
+    const bare = (t) => norm(t).replace(/[^\p{L}\p{N}]+/gu, "");
+    const texts = pairs.map((p) => bare(p.entry.text));
+    const ones = pairs.map((p) => bare(Rules.jsonAt(p.item, field)));
+    for (const [f] of fieldsOf(pairs[0].item)) {
+      if (f === field || f === "#") continue;
+      const twos = pairs.map((p) => bare(Rules.jsonAt(p.item, f)));
+      const adds = twos.filter((t, i) => /\p{L}{2}/u.test(t) && !ones[i].includes(t));
+      if (adds.length < pairs.length * 0.5 || new Set(adds).size < adds.length * 0.6) continue; // (nothing new, or the same for many: an uploader)
+      if (texts.filter((t, i) => t.includes(ones[i] + twos[i])).length >= pairs.length * 0.8) return "{" + field + "} {" + f + "}";
+      if (texts.filter((t, i) => t.includes(twos[i] + ones[i])).length >= pairs.length * 0.8) return "{" + f + "} {" + field + "}";
+    }
+    return field;
+  }
+  function uploaderField(items, titleField) {
+    if (typeof RawSources === "undefined" || !RawSources.chapterSaid || items.length < 6) return "";
+    const by = new Map();
+    for (const item of items) {
+      const said = RawSources.chapterSaid(Rules.jsonAt(item, titleField));
+      if (said) by.set(said.key, [...(by.get(said.key) || []), item]);
+    }
+    const doubled = [...by.values()].filter((g) => g.length > 1);
+    if (doubled.length < by.size * 0.3) return "";
+    let best = "", fewest = Infinity;
+    for (const [f] of fieldsOf(items[0])) {
+      const said = new Set(items.map((x) => String(Rules.jsonAt(x, f) || "")));
+      if (said.size < 2 || said.size > Math.max(2, by.size / 2) || said.size >= fewest) continue;
+      if (doubled.filter((g) => new Set(g.map((x) => String(Rules.jsonAt(x, f) || ""))).size > 1).length < doubled.length * 0.9) continue;
+      best = f;
+      fewest = said.size;
+    }
+    return best;
+  }
+
   // The chapter list in a piece of data the page loaded, matched with the list the page shows (entries: [{ url, text }], absolute addresses).
   // { json, listUrl, reverse, shown, count, partial, pairs } or null. json is the rule's toc.json; shown: the chapters in this part of the data; count: how many
   // the data says there are; partial: the data holds only some of them and does not say how to ask for the rest.
-  function listFromData(data, dataUrl, entries) {
+  // `bookUrl`: the page the list is on.
+  // (script: the data is in the list's page itself, by that name: UserRules.pageData; dataUrl is that page)
+  function listFromData(data, dataUrl, entries, bookUrl, script) {
     if (!Rules || !entries || !entries.length) return null;
     const byText = new Map(entries.map((e) => [norm(e.text), e]));
     const texts = entries.map((e) => [norm(e.text), e]);
     // the entry the page shows for a title: the one that is the title, or that starts with it (a date may follow)
     const entryFor = (t) => byText.get(t) || (texts.find(([x]) => x.startsWith(t) && !/[\p{L}\p{N}]/u.test(x.charAt(t.length))) || [])[1];
+    // what each entry's address has in it: its parts and what its ? holds. Those that change from entry to entry say which chapter it is
+    const partsOf = (u) => {
+      try {
+        const x = new URL(u);
+        return [...x.pathname.split("/").map(decode), ...paramsOf(x).map(([, v]) => v)];
+      } catch (e) {
+        return [];
+      }
+    };
+    const parted = entries.map((e) => partsOf(e.url));
+    const changing = (parted[0] || []).map((_, i) => new Map(parted.map((p, n) => [p[i], entries[n]]))).filter((m) => m.size >= Math.max(3, entries.length * 0.8));
     let best = null;
-    for (const { path, items, parent, parentPath } of arraysIn(data)) {
+    for (const { path, items: raw, parent, parentPath } of arraysIn(data, "", null, "", 0, [], !!script)) {
+      if (script && Rules.jsonAt(data, path) !== raw) continue; // ("*" finds another first)
+      const items = Rules.rowsOf(raw).filter(Boolean);
+      if (!items.length) continue;
       // each chapter in the data paired with the entry the page shows for it, by its title
       let pairs = [];
       let titleField = "";
@@ -636,6 +859,15 @@
           titleField = f;
         }
       }
+      // (names said more than once, a chapter of each group that uploads it: which is which, the addresses say)
+      if (pairs.length && byText.size < entries.length) {
+        for (const by of changing) {
+          for (const [f] of fieldsOf(items[0])) {
+            const got = items.map((item) => ({ item, entry: by.get(String(Rules.jsonAt(item, f))) })).filter((p) => p.entry);
+            if (got.length >= pairs.length && got.filter((p) => norm(p.entry.text).startsWith(norm(Rules.jsonAt(p.item, titleField)))).length >= got.length * 0.9) pairs = got;
+          }
+        }
+      }
       if (pairs.length < Math.min(3, items.length)) {
         // ... or by its address, where a field holds the chapter's own (its path or the whole address): a title the page runs into its date, "Chapter 2152 days
         // ago" (manhuatop.org: "Chapter 215" and "2 days ago" in two elements of the link), pairs with nothing; its title is then the field each entry starts with
@@ -643,18 +875,35 @@
         const byUrl = new Map(entries.map((e) => [keyOf(e.url), e]));
         for (const [f, v] of fieldsOf(items[0])) {
           if (typeof v !== "string" || !/^(https?:\/\/|\/)/.test(v)) continue;
-          const got = [];
-          for (const item of items) {
-            let u = "";
-            try {
-              u = new URL(String(Rules.jsonAt(item, f)), dataUrl).href;
-            } catch (e) {
-              continue;
+          // (a path is the data's own site's, or the page's: data on api.novelbuddy.me says "/titles/...", which is on novelbuddy.me)
+          for (const from of [dataUrl, entries[0].url]) {
+            const got = [];
+            for (const item of items) {
+              let u = "";
+              try {
+                u = new URL(String(Rules.jsonAt(item, f)), from).href;
+              } catch (e) {
+                continue;
+              }
+              const e = byUrl.get(keyOf(u));
+              if (e) got.push({ item, entry: e });
             }
-            const e = byUrl.get(keyOf(u));
-            if (e) got.push({ item, entry: e });
+            if (got.length > pairs.length) pairs = got;
           }
-          if (got.length > pairs.length) pairs = got;
+        }
+        // ... or by the part of its address that says which chapter it is, a field of the data (its number or id; its place in a list of names), when the page words
+        // its title another way: "Ch. 3281 Marching Legions 13 hours ago" for "Chapter 3281 Marching Legions" (chikari.moe)
+        if (pairs.length < Math.min(3, items.length)) {
+          for (const by of changing) {
+            for (const [f] of fieldsOf(items[0])) {
+              const got = [];
+              for (const item of items) {
+                const e = by.get(String(Rules.jsonAt(item, f)));
+                if (e) got.push({ item, entry: e });
+              }
+              if (got.length > pairs.length) pairs = got;
+            }
+          }
         }
         if (pairs.length < Math.min(3, items.length)) continue;
         titleField = "";
@@ -668,6 +917,7 @@
             break;
           }
         }
+        if (!titleField) titleField = titleSaid(pairs);
         if (!titleField) continue;
       }
       // each part of the entries' addresses that is a field of their chapter (the same field for nearly all of them) becomes {field}
@@ -687,15 +937,33 @@
         }
         return "";
       };
+      // (... or a part made of one or two fields: "chapter-{number}", "{id}-{slug}")
+      const madeOf = (valueOf) => {
+        const v0 = valueOf(first);
+        if (urls.every((u) => valueOf(u) === v0)) return "";
+        const holds = (t) => pairs.filter((p, i) => t.replace(/\{([^{}]+)\}/g, (_, f) => String(Rules.jsonAt(p.item, f))) === valueOf(urls[i])).length >= pairs.length * 0.8;
+        const put = (t, [f, v]) => {
+          const at = new RegExp("(^|[^\\p{L}\\p{N}])" + v.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&") + "(?![\\p{L}\\p{N}}])", "u");
+          return at.test(t) ? t.replace(at, (_, b) => b + "{" + f + "}") : "";
+        };
+        const fields = fieldsOf(pairs[0].item).filter(([, v]) => v && v.length < v0.length).sort((a, b) => b[1].length - a[1].length);
+        const ones = fields.map((f) => put(v0, f)).filter(Boolean);
+        return ones.find(holds) || ones.flatMap((t) => fields.map((f) => put(t, f))).filter(Boolean).find(holds) || "";
+      };
+      const segAt = (i) => (u) => decode(u.pathname.split("/")[i] || "");
       const segs = first.pathname.split("/").map((s, i) => {
-        const f = s ? fieldFor((u) => decode(u.pathname.split("/")[i] || "")) : "";
+        const f = s ? fieldFor(segAt(i)) : "";
         return f ? "{" + f + "}" : s;
       });
+      const joined = segs.map((s, i) => (s && !/^\{.+\}$/.test(s) && madeOf(segAt(i))) || s);
       const query = paramsOf(first).map(([k]) => {
         const f = fieldFor((u) => u.searchParams.get(k) || "");
         return encodeURIComponent(k) + "=" + (f ? "{" + f + "}" : encodeURIComponent(first.searchParams.get(k)));
       });
-      if (!segs.some((s) => /^\{.+\}$/.test(s)) && !query.some((q) => /=\{.+\}$/.test(q))) continue; // (no part of the addresses comes from the data)
+      // (a field that is the whole address, or its path)
+      const whole = !query.length && fieldsOf(pairs[0].item).map(([f, v]) => (/^https?:\/\//.test(v) ? "{" + f + "}" : v.startsWith("/") ? first.origin + "/{" + f + "}" : "")).filter(Boolean)
+        .find((t) => pairs.filter((p) => sameAddress(Rules.fillLink(t, [], p.item, dataUrl), p.entry.url)).length >= pairs.length * 0.8);
+      if (!whole && !joined.some((s) => /\{.+\}/.test(s)) && !query.some((q) => /=\{.+\}$/.test(q))) continue; // (no part of the addresses comes from the data)
       // the data's first part (offset 0, page 1), and how to get to it from a chapter's address (or the book's): the part of it they hold too, the book's slug or id
       let dataAt = null;
       try {
@@ -704,26 +972,42 @@
         continue;
       }
       const keys = paramsOf(dataAt).map(([k]) => k);
-      const page = keys.find((k) => OFFSET.test(k)) || keys.find((k) => PAGE.test(k) && !LIMIT.test(k)) || "";
+      const page = script ? "" : keys.find((k) => OFFSET.test(k)) || keys.find((k) => PAGE.test(k) && !LIMIT.test(k)) || "";
       if (page && OFFSET.test(page)) dataAt.searchParams.set(page, "0");
       else if (page && Number(dataAt.searchParams.get(page)) > 1) dataAt.searchParams.set(page, "1");
-      const listUrl = Rules.listUrlRule(dataAt.href, first.href, true);
-      if (!listUrl) continue;
-      const book = new RegExp(listUrl.match).exec(first.href);
-      const bookPart = book ? book[1] : "";
-      // (the book's part of a chapter's address, when the data does not hold it, is the same part of the book's address: $1)
-      const link = first.origin + segs.map((s) => (bookPart && s === bookPart ? "$1" : s)).join("/") + (query.length ? "?" + query.join("&") : "");
-      const groups = Rules.groupsOf(listUrl.to, dataAt.href);
-      const fits = pairs.filter((p) => sameAddress(Rules.fillLink(link, groups, p.item, dataAt.href), p.entry.url)).length;
-      if (fits < pairs.length * 0.8) continue;
+      const listUrl = Rules.listUrlRule(dataAt.href, first.href, true, bookUrl);
+      if (!listUrl && !script) continue;
+      const book = listUrl && new RegExp(listUrl.match).exec(first.href);
+      const bookParts = book ? book.slice(1).map((x) => x || "") : [];
+      const bookPart = bookParts[bookParts.length - 1] || "";
+      // (a part of a chapter's address that is the book's, when the data does not hold it, is the same part of the book's address: $1)
+      const ofBook = (x) => (x && bookParts.includes(x) ? "$" + (bookParts.indexOf(x) + 1) : "");
+      const inQuery = (q) => { // (name=value, as it is put in the address)
+        const at = q.indexOf("=") + 1;
+        const i = bookParts.findIndex((x) => x && q.slice(at) === encodeURIComponent(x));
+        return i < 0 ? q : q.slice(0, at) + "$" + (i + 1);
+      };
+      const linkOf = (path) => first.origin + path.map((s) => ofBook(s) || s).join("/") + (query.length ? "?" + query.map(inQuery).join("&") : "");
+      const groups = listUrl ? Rules.groupsOf(listUrl.to, dataAt.href) : [];
+      const fits = (t) => pairs.filter((p) => sameAddress(Rules.fillLink(t, groups, p.item, dataAt.href), p.entry.url)).length >= pairs.length * 0.8;
+      // (a part of the address that is this book's id with its name, "4711-the-glass-orchard", when the data's address says only the id: no other book's links could be
+      // made with it)
+      const thisBookOnly = (t) => !!bookPart && t.split(/[/?&=]/).some((x) => !/[{$]/.test(x) && x !== bookPart && (x.startsWith(bookPart + "-") || x.startsWith(bookPart + "_") || x.startsWith(bookPart + ".") || x.endsWith("-" + bookPart) || x.endsWith("_" + bookPart) || x.endsWith("." + bookPart)));
+      const link = [linkOf(segs), whole, linkOf(joined)].find((t) => t && !thisBookOnly(t) && fits(t));
+      if (!link) continue;
+      // (no way from the book's address to what the links say of it, a part with a number in it that the data does not have: no other book's)
+      if (script && !listUrl && link.replace(/^https?:\/\/[^/]+/, "").split(/[/?&=]/).some((x) => !/[{$]/.test(x) && /\d/.test(x))) continue;
       // how many there are, and how to ask for the rest
       const totals = totalsNear(parent, parentPath, items);
-      const json = { ...(path ? { items: path } : {}), title: titleField, link };
+      if (page && /\{#\}/.test(link)) continue; // (a place in the list says nothing on its other parts)
+      const json = { ...(script ? { script } : {}), ...(path ? { items: path } : {}), title: nameOfTwo(pairs, titleField), link };
       if (page && (totals.count || totals.pages)) {
         json.page = page;
         if (totals.count) json.count = totals.count;
         else json.pages = totals.pages;
       }
+      const by = uploaderField(items, titleField);
+      if (by) json.by = by;
       const limit = keys.find((k) => LIMIT.test(k) && k !== page);
       const partial = !json.page && ((totals.countValue > items.length) || totals.pagesValue > 1 || (!!limit && Number(dataAt.searchParams.get(limit)) === items.length));
       const order = orderOf(items.map((item) => ({ text: String(Rules.jsonAt(item, titleField) || ""), href: Rules.fillLink(link, groups, item, dataAt.href) })));
@@ -731,7 +1015,7 @@
       // (part of a list whose address names no page, though the data says it is page 1 of more, "page": 1 beside its "total": 221 (manhuatop.org): that name, as the
       // address's page, is tried by listFromLoaded before it is believed)
       const pageField = !page && parent && typeof parent === "object" ? Object.keys(parent).find((k) => PAGE.test(k) && !LIMIT.test(k) && Number(parent[k]) === 1) : "";
-      if (partial && pageField && (totals.count || totals.pages)) got.pageGuess = { name: pageField, count: totals.count, pages: totals.pages, dataUrl: dataAt.href, first: String(Rules.jsonAt(items[0], titleField) || "") };
+      if (partial && pageField && (totals.count || totals.pages)) got.pageGuess = { name: pageField, count: totals.count, pages: totals.pages, dataUrl: dataAt.href, first: String(Rules.nameAt(items[0], json.title) || "") };
       if (!best || (best.partial && !got.partial) || (best.partial === got.partial && got.pairs > best.pairs)) best = got;
     }
     return best;
@@ -742,6 +1026,8 @@
     const shown = norm(shownText);
     let best = null;
     const walk = (v, path, depth) => {
+      // (... or a list of paragraphs, read as one text)
+      if (Array.isArray(v) && path && v.length >= 3 && v.filter((x) => typeof x === "string").length >= v.length * 0.9) return walk(v.filter((x) => typeof x === "string").join(" "), path, depth);
       if (typeof v === "string") {
         if (v.length < 300) return;
         const plain = norm(v.replace(/<[^>]*>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'"));
@@ -756,8 +1042,46 @@
     return best;
   }
 
+  // The list of a chapter's pictures in a piece of data the page loaded, for the pictures it shows (`shown`: their addresses as the browser has them): the list
+  // whose addresses are those pictures', the longest (a page shows its pictures as one scrolls). -> { pictures, picture?, prefix?, count, back } (user-rules.js
+  // json) or null.
+  function picturesInDataOf(data, dataUrl, shown) {
+    const plain = (u) => String(u).split(/[?#]/)[0];
+    const want = new Set(shown.map(plain));
+    const origins = [...new Set(shown.map((u) => { try { return new URL(u).origin; } catch (e) { return ""; } }).filter(Boolean))];
+    let best = null;
+    const lists = [];
+    const walk = (v, path, depth) => {
+      if (!v || typeof v !== "object" || depth > 6) return;
+      if (Array.isArray(v) && v.length && path) lists.push([path, v]);
+      for (const [k, x] of Object.entries(v).slice(0, Array.isArray(v) ? 3 : 200)) if (KEY.test(k)) walk(x, path ? path + "." + k : k, depth + 1);
+    };
+    walk(data, "", 0);
+    for (const [path, items] of lists) {
+      const first = items[0];
+      const fields = typeof first === "string" ? [""] : Array.isArray(first) ? first.map((x, i) => (typeof x === "string" ? String(i) : "")).filter(Boolean) : fieldsOf(first).filter(([, v]) => /[./]/.test(v)).map(([f]) => f);
+      for (const picture of fields) {
+        // (a folder the page's script puts before each: what the address on the page has before the data's own path)
+        const said = String((picture ? Rules.jsonAt(first, picture) : first) || "").replace(/^\/+/, "").split(/[?#]/)[0];
+        const at = said && !/^https?:/i.test(said) ? shown.map(plain).find((u) => u.endsWith("/" + said)) : "";
+        const folder = at ? at.slice(0, -said.length - 1) : "";
+        for (const prefix of ["", ...origins, ...(folder && !origins.includes(folder) ? [folder] : [])]) {
+          const json = { pictures: path, ...(picture ? { picture } : {}), ...(prefix ? { prefix } : {}) };
+          const urls = Rules.picturesInData(data, json, dataUrl);
+          const back = urls.filter((u) => want.has(plain(u))).length;
+          if (!back || back < Math.min(3, want.size) || back < want.size * 0.6) continue;
+          if (!best || urls.length > best.count || (urls.length === best.count && back > best.back)) best = { ...json, count: urls.length, back };
+        }
+      }
+    }
+    return best;
+  }
+
   // How to get a chapter's data address from the chapter's own: the parts of the chapter's address that are a slug or an id (a hyphen or a digit in them) and are
-  // in the data's address too become $1, $2... { match, to } or null when the data's address is not made from the chapter's (it must come back out of it).
+  // in the data's address too become $1, $2... { match, to } or null when the data's address is not made from the chapter's (it must come back out of it). What comes
+  // after the last of them is left out, and one before it that the data does without is any: they are this book's (weebcentral.com's /series/<id>/<its name>).
+  // A part can hold it at its front or its end: 4711 of "4711-the-glass-orchard", 12 of "chapter-12". A word that is not the site's own (Rules.SECTION: novel,
+  // read, chapter...) is the book's too: a book can have a name of one word.
   function dataUrlRule(pageUrl, dataUrl) {
     let page = null;
     let data = null;
@@ -776,16 +1100,33 @@
     const usedQ = new Set();
     const parts = [];
     let n = 0;
+    let last = 0;
     for (const s of page.pathname.split("/").filter(Boolean)) {
-      const value = decode(s);
-      const i = n < 9 && /\d|-/.test(s) ? dataSegs.findIndex((d, k) => !used.has(k) && decode(d) === value) : -1;
-      const q = n < 9 && /\d|-/.test(s) && i < 0 ? query.findIndex(([, v], k) => !usedQ.has(k) && v === value) : -1;
+      const inPath = (value) => (n < 9 ? dataSegs.findIndex((d, k) => !used.has(k) && decode(d) === value) : -1);
+      const inQuery = (value) => (n < 9 ? query.findIndex(([, v], k) => !usedQ.has(k) && v === value) : -1);
+      let i = -1;
+      let q = -1;
+      let pattern = "([^/?#]+)";
+      const own = !Rules.SECTION.test(s);
+      if (own) {
+        i = inPath(decode(s));
+        if (i < 0) q = inQuery(decode(s));
+        const front = /^([^\-_.]+)[-_.]/.exec(decode(s));
+        const end = /[-_.]([^\-_.]+)$/.exec(decode(s));
+        for (const [piece, as] of [[front, "([^/?#_.-]+)[_.-][^/?#]*"], [end, "[^/?#]*[_.-]([^/?#_.-]+)"]]) {
+          if (i >= 0 || q >= 0 || !piece || !/\d/.test(piece[1])) continue;
+          i = inPath(piece[1]);
+          if (i < 0) q = inQuery(piece[1]);
+          if (i >= 0 || q >= 0) pattern = as;
+        }
+      }
       if (i < 0 && q < 0) {
-        parts.push(esc(s));
+        parts.push(own ? "[^/?#]+" : esc(s));
         continue;
       }
       n++;
-      parts.push("([^/?#]+)");
+      parts.push(pattern);
+      last = parts.length;
       if (i >= 0) {
         dataSegs[i] = "$" + n;
         used.add(i);
@@ -795,7 +1136,7 @@
       }
     }
     if (!n) return null;
-    const match = "^https://(?:www\\.)?" + esc(bare(page.hostname)) + "/" + parts.join("/") + "(?:[/?#]|$)";
+    const match = "^https://(?:www\\.)?" + esc(bare(page.host)) + "/" + parts.slice(0, last).join("/") + "(?:[/?#]|$)";
     const to = data.origin + dataSegs.join("/") + (query.length ? "?" + query.map(([k, v]) => encodeURIComponent(k) + "=" + (/^\$\d$/.test(v) ? v : encodeURIComponent(v))).join("&") : "");
     const m = new RegExp(match).exec(page.href);
     const back = m ? Rules.expand(to, m, page.href) : "";
@@ -1034,7 +1375,9 @@
   // element with a chapter's worth of text (300 characters) on both. A page where the selector finds something is taken for a chapter by the book-recording
   // script (book-capture.js), so it must find nothing on the book's page (`bookPage`, when known); without that page to try it on, only a selector that names
   // the box (an id or a class) is kept, not a bare path. { selector, sizes: [characters on each] } or null.
-  function textSelectorFor(docA, docB, bookPage) {
+  // `others`: more chapters' pages, from far off in the list, the selector must find the text on too (a box that is the same on two neighbouring chapters may
+  // not be on a chapter 1,300 chapters later).
+  function textSelectorFor(docA, docB, bookPage, others) {
     const box = textBoxOf(docA);
     if (!box) return null;
     const textOn = (sel, doc) => {
@@ -1045,29 +1388,81 @@
         return 0;
       }
     };
-    for (const sel of [selectorFor(box, docA), selectorFor(box, docA, true)]) {
-      if (!sel || sel === "body") continue;
-      if (bookPage ? !!bookPage.querySelector(sel) : !/[#.]/.test(sel)) continue;
-      const sizes = [textOn(sel, docA), docB ? textOn(sel, docB) : 0];
-      if (sizes[0] >= 300 && (!docB || sizes[1] >= 300)) return { selector: sel, sizes };
+    const more = (others || []).filter((d) => d && textBoxOf(d)); // (one with a chapter's text: not a locked chapter, an announcement)
+    const tryBox = (el) => {
+      for (const sel of [selectorFor(el, docA), selectorFor(el, docA, true)]) {
+        if (!sel || sel === "body") continue;
+        if (bookPage ? !!bookPage.querySelector(sel) : !/[#.]/.test(sel)) continue;
+        const sizes = [textOn(sel, docA), docB ? textOn(sel, docB) : 0];
+        if (sizes[0] >= 300 && (!docB || sizes[1] >= 300) && more.every((d) => textOn(sel, d) >= 300)) return { selector: sel, sizes };
+      }
+      return null;
+    };
+    const own = tryBox(box);
+    if (own || !docB) return own;
+    // The box differs from chapter to chapter (a site whose chapters were copied from several others: novelnice.com's text is in div.cha-words in one chapter,
+    // div.chapter-entity in another, a bare div in a third), while a box around it is the same on every page (div.chapter-prose): the boxes around it that hold
+    // little else (not the page with its comments and menus), one named by its own id or class first, as that is the one a third chapter has too.
+    const boxLength = clean(box.textContent).length;
+    const around = [];
+    for (let n = box.parentElement, depth = 0; n && n !== docA.body && depth < 4; n = n.parentElement, depth++) {
+      if (clean(n.textContent).length > boxLength * 1.3) break;
+      around.push(n);
     }
-    return null;
+    const found = around.map(tryBox).filter(Boolean);
+    const wider = found.find((f) => /^[a-z]+[#.][^\s>:]+$/i.test(f.selector)) || found[0] || null;
+    return wider && { ...wider, wider: true };
   }
+
+  // Are two chapters' pages a comic's: a run of pictures on them (pics: imagesSelectorFor's), with no chapter text (got: textSelectorFor's), a short one beside them (a
+  // comic's notes or disclaimer: rawkuma.net, 974 characters beside 10 and 29 pictures), or only a box around texts that differ (wider): on a comic's page that is
+  // its blurb and menus (mangamikan.com: 1,619 characters beside 20 pictures). A longer text (up to 5,000 characters) is a comic's too when the pictures are in a box
+  // of their own inside it, with no text to speak of between them (rokaricomics.com's div.postarea: breadcrumbs, menus and a blurb, 2,387 characters, around the 14
+  // pictures of #readerarea); a novel's illustrations are between its paragraphs.
+  const littleText = (got) => !got || !!got.wider || Math.max(...got.sizes) < 1500;
+  function picturesApart(got, pics, doc) {
+    if (Math.max(...got.sizes) >= 5000) return false;
+    try {
+      const text = doc.querySelector(got.selector);
+      const imgs = [...doc.querySelectorAll(pics.selector)].filter((i) => text && text.contains(i));
+      // (into the box inside with the most pictures, as long as it has 5 and a third of them: other series' covers may be in the text's box too, webtoons.com's)
+      const need = Math.max(5, imgs.length / 3);
+      const held = (e) => imgs.filter((i) => e.contains(i)).length;
+      for (let box = imgs.length >= 5 ? text : null; box; ) {
+        if (clean(box.textContent).length < 300) return true;
+        const [most] = [...box.children].map((e) => ({ e, n: held(e) })).sort((x, y) => y.n - x.n);
+        box = most && most.n >= need ? most.e : null;
+      }
+      return false;
+    } catch (e) {
+      return false; // a selector the browser cannot use
+    }
+  }
+  const comicOf = (got, pics, two, doc) => !!pics && Math.min(...pics.counts.filter((n, i) => i === 0 || two)) >= 5 && (littleText(got) || (!!doc && picturesApart(got, pics, doc)));
 
   // (a comic whose pictures a script draws: the list in the page that names them, user-rules.js scriptLists / scriptPicturesFor)
   const scriptLists = (html) => Rules.scriptLists(html);
   const scriptPicturesFor = (html, shown, pageUrl) => Rules.scriptPicturesFor(html, shown, pageUrl);
 
-  if (isNode) module.exports = { guessPicks, collect, MAX_LOCAL, selectorIn, bookTitleDropFor, saidOf, selectorFor, interpret, asRuleParts, orderOf, titleDropFor, stableClasses, KINDS, MAX_CANDIDATES, listFromData, textInData, dataUrlRule, nextFromData, textBoxOf, textSelectorFor, imagesSelectorFor, pictureGroup, galleryOf, pagePictureFor, scriptLists, scriptPicturesFor };
+  if (isNode) module.exports = { guessPicks, collect, MAX_LOCAL, selectorIn, selectorOfLinks, bookTitleDropFor, titleInFor, saidOf, selectorFor, interpret, asRuleParts, orderOf, titleDropFor, stableClasses, KINDS, MAX_CANDIDATES, listFromData, textInData, picturesInDataOf, dataUrlRule, nextFromData, textBoxOf, textSelectorFor, imagesSelectorFor, pictureGroup, galleryOf, pagePictureFor, scriptLists, scriptPicturesFor, openTemplates, statedCount, partOfList, nextPagesOf, comicOf };
   if (typeof document === "undefined" || typeof location === "undefined") return; // loaded by a test, not injected into a page
   if (!/^https?:$/.test(location.protocol)) return;
+  const ext = typeof browser !== "undefined" ? browser : typeof chrome !== "undefined" ? chrome : null; // (none in a test's page)
+  const host = location.hostname.replace(/^www\./, "");
+  let sentHtml = ""; // (this page as sent, its scripts in it: where a comic's script keeps the list of its pictures)
+  let loadedPages = []; // (what the page's script asked for that came as a piece of a page, HTML: [{ url, html }]; loadedData)
+  let loadedCache = null; // (loadedData)
+  // Calibrate (calibrate-behind.js listBehind, textBehind) uses only what finds a list or a chapter's text in what the page's script asked its site for: no bar, no run
+  if (window.__P2PREAD_DETECT_PARTS) {
+    delete window.__P2PREAD_DETECT_PARTS;
+    window.__p2preadDetect = { listFromData, titleDropFor, titleInFor, selectorOfLinks, listFromLoaded, listFromAsked, textFromLoaded, textFromPages, picturesFromLoaded, again: () => { loadedCache = null; } };
+    return;
+  }
   // A bar still on the page: a run in progress is left alone; one that has finished (its answer is only showing) is replaced by this run.
   const old = document.getElementById("gemini-detect-bar");
   if (old && old.dataset.running) return;
   if (old) old.remove();
 
-  const ext = typeof browser !== "undefined" ? browser : chrome;
-  const host = location.hostname.replace(/^www\./, "");
   const LABEL = { title: "title", author: "author", description: "synopsis", cover: "cover", genre: "genres", chapterList: "chapter list", pager: "chapter-list pages", next: "next-chapter link", prev: "previous-chapter link" };
 
   // The bar at the bottom of the page: what is going on, then what was found (text only: nothing from the page is put in as markup).
@@ -1111,7 +1506,7 @@
       bar.dataset.result = JSON.stringify(parts);
       return before;
     }
-    await ext.storage.local.set({ [UserRules.KEY]: UserRules.withDetected(before, host, parts) });
+    await ext.storage.local.set({ [UserRules.KEY]: UserRules.withDetected(before, host, parts, 0, location.href) });
     await rerecord();
     return before;
   }
@@ -1205,19 +1600,82 @@
   async function listFromListPage(url) {
     const res = await fetch(url, { credentials: "include" }).catch(() => null);
     if (!res || !res.ok) return null;
-    const there = new DOMParser().parseFromString(await res.text(), "text/html");
-    const { candidates, selectors } = collect(there, url);
+    const there = openTemplates(new DOMParser().parseFromString(await res.text(), "text/html"));
+    const local = !!window.__P2PREAD_DETECT_LOCAL;
+    const { candidates, selectors } = collect(there, url, local ? MAX_LOCAL : MAX_CANDIDATES);
     if (!candidates.some((c) => c.kind === "list")) return null;
-    const reply = await ext.runtime.sendMessage({ type: "book:detect", candidates, page: { host, title: there.title } }).catch((e) => ({ error: e.message }));
-    if (!reply || reply.error) return null;
-    const { found } = interpret(reply.picks, candidates, selectors);
+    // (asked as the book's page was; with no AI, or one that does not answer, looked at as Import to library looks at a page)
+    let picks = null;
+    if (!local) {
+      const reply = await ext.runtime.sendMessage({ type: "book:detect", candidates, page: { host, title: there.title } }).catch((e) => ({ error: e.message }));
+      if (reply && !reply.error) picks = reply.picks;
+    }
+    if (!picks) picks = guessPicks(candidates, selectors, there, {});
+    const { found } = interpret(picks, candidates, selectors);
     if (!found.chapterList || !present("chapterList", found.chapterList, there, url)) return null;
     if (found.pager && !present("pager", found.pager, there, url)) delete found.pager;
-    const order = orderOf([...there.querySelectorAll(found.chapterList)].map((a) => ({ text: clean(a.textContent), href: a.getAttribute("href") }))) || reply.picks.listOrder;
+    const order = orderOf([...there.querySelectorAll(found.chapterList)].map((a) => ({ text: clean(a.textContent), href: a.getAttribute("href") }))) || picks.listOrder;
     const tried = tryListRule(found, order, there, url);
     if (!tried.pagesOk) delete found.pager;
+    // its other pages reached one at a time, by a link that says next (no bar of page numbers)
+    const next = found.pager ? null : await nextPagesOf(there, url, found.chapterList).catch(() => null);
+    if (next) tried.summary += ", " + next.summary;
+    // (still only some of the chapters, and no way to the others: no list, rather than one numbered from the wrong chapter)
+    if (!found.pager && !next && (partOfList(found.chapterList, picks.chapterCount, there) || {}).later) return null;
     const links = [...there.querySelectorAll(found.chapterList)].map((a) => { try { return new URL(a.getAttribute("href"), url).href; } catch (e) { return ""; } }).filter((u) => /^https?:/.test(u));
-    return { found: { chapterList: found.chapterList, ...(found.pager ? { pager: found.pager } : {}) }, order, tried, url, links };
+    return { found: { chapterList: found.chapterList, ...(found.pager ? { pager: found.pager } : {}) }, order, tried, url, links, nextPages: next ? next.selector : null };
+  }
+
+  // A list page whose other pages are reached one at a time, by a link that says next, with no bar of page numbers (novelnice.com's /read/<book>/chapters, then
+  // ?page=2&sort=asc ...): the links of the box that holds that link, as a rule's pages { kind: "next" } (the engine follows it from page to page: user-rules.js
+  // nextPageIn). Kept when the page it leads to is this list's own (its address with a page number), holds more of the list's chapters, and names a page after it
+  // the same way, or none (the last). { selector, summary } or null.
+  async function nextPagesOf(doc, url, listSelector) {
+    let here = null;
+    try {
+      here = new URL(url);
+    } catch (e) {
+      return null;
+    }
+    const listed = new Set(doc.querySelectorAll(listSelector));
+    const mine = new Set([...listed].map((a) => a.getAttribute("href")));
+    const stem = (p) => p.replace(/\/+$/, "").replace(/\/(?:page\/)?\d+$/, ""); // (/chapters?page=2, /chapters/2 and /chapters/page/2 are /chapters)
+    const tried = new Set();
+    for (const a of doc.querySelectorAll("a[href]")) {
+      if (listed.has(a) || !Rules.nextPageIn([a], url)) continue;
+      const box = a.parentElement;
+      const base = box && box !== doc.body ? selectorFor(box, doc) : "";
+      if (!base || tried.has(base)) continue;
+      tried.add(base);
+      const selector = base + " a";
+      let u = null;
+      try {
+        u = new URL(Rules.nextPageIn([...doc.querySelectorAll(selector)], url));
+      } catch (e) {
+        continue;
+      }
+      if (u.origin !== here.origin || u.href === here.href.split("#")[0] || stem(u.pathname) !== stem(here.pathname)) continue;
+      const page2 = await fetchDocAsSent(u.href);
+      if (!page2) continue;
+      const theirs = [...page2.querySelectorAll(listSelector)].map((x) => x.getAttribute("href"));
+      if (theirs.length < 5 || theirs.filter((h) => !mine.has(h)).length < theirs.length * 0.8) continue;
+      const after = Rules.nextPageIn([...page2.querySelectorAll(selector)], u.href);
+      if (after && (after === u.href || after === here.href.split("#")[0])) continue;
+      return { selector, summary: "its other pages one after another by the link that says next (" + pathOf(u.href) + (after ? ", " + pathOf(after) : "") + " …)" };
+    }
+    return null;
+  }
+
+  // A fetched page's <template> elements opened where they are, as the extension's reader sees them when a selector finds nothing outside them (raw-sources.js
+  // linksUnder): novelping.com's /ajax/chapter-archive answers with every chapter's row inside a <template>, which the page's script lays out in columns, and a
+  // selector does not look inside a template. (The page itself, freshly parsed, is changed: nothing else holds it.)
+  function openTemplates(doc) {
+    for (let round = 0; round < 3; round++) {
+      const all = [...doc.querySelectorAll("template")];
+      if (!all.length) break;
+      for (const t of all) t.replaceWith(t.content);
+    }
+    return doc;
   }
 
   // A list the page's script asked for as a page of its own, not as data: the Madara theme's POST to <book>/ajax/chapters/, which answers with the list's
@@ -1225,7 +1683,7 @@
   // the list, a POST as the script did; the one whose answer holds the list's links (`selector` on this page) is the list's address, kept when it comes back
   // out of the book's address and a chapter's (dataUrlRule). -> as listFromListPage: { found, order, tried (with listUrl and post), url }, or null.
   async function listFromAsked(selector) {
-    const want = new Set([...document.querySelectorAll(selector)].map((a) => a.href.split("#")[0]).filter((h) => /^https?:/.test(h)));
+    const want = new Set([...document.querySelectorAll(selector)].map((a) => (a.href || "").split("#")[0]).filter((h) => /^https?:/.test(h)));
     if (want.size < 5) return null;
     const asked = [...new Set(performance.getEntriesByType("resource").filter((e) => e.initiatorType === "fetch" || e.initiatorType === "xmlhttprequest").map((e) => String(e.name).split("#")[0]))]
       .filter((u) => Rules.sameSite(u, host)).reverse().slice(0, 12);
@@ -1235,21 +1693,27 @@
         const res = await fetch(url, { credentials: "include", ...(post ? { method: "POST", headers: { "X-Requested-With": "XMLHttpRequest" } } : {}), ...timeout() }).catch(() => null);
         const text = res && res.ok ? await res.text().catch(() => "") : "";
         if (!text || /^\s*[[{]/.test(text)) continue; // (data is listFromLoaded's)
-        const there = new DOMParser().parseFromString(text.replace(/<script[\s\S]*?<\/script>/gi, ""), "text/html");
-        const sel = selectorIn(there, url, selector, want);
+        const there = openTemplates(new DOMParser().parseFromString(text.replace(/<script[\s\S]*?<\/script>/gi, ""), "text/html"));
+        const sel = selectorIn(there, url, selector, want) || selectorOfLinks(there, url, want);
         if (!sel) continue;
-        const listUrl = dataUrlRule(location.href, url);
+        // (made from the book's address, or from a chapter's too where the two are under different paths, /manga/<book> and /read/<book>/<chapter>)
+        const listUrl = [dataUrlRule(location.href, url), Rules.listUrlRule(url, [...want][0], true, location.href)].find((x) => {
+          if (!x) return false;
+          const rule = Rules.toRule({ host, selector: "p", toc: { list: sel, listUrl: x, ...(post ? { post: true } : {}) } }, null);
+          if (!rule.toc.url || rule.toc.url(location.href) !== url) return false;
+          // (Import starts from the book, a watch from a chapter: from a chapter whose address says nothing of the book, weebcentral.com's /chapters/<code>, through its link to the book)
+          const fromChapter = rule.toc.url([...want][0]);
+          return !fromChapter || fromChapter === url;
+        });
         if (!listUrl) continue;
-        const rule = Rules.toRule({ host, selector: "p", toc: { list: sel, listUrl, ...(post ? { post: true } : {}) } }, null);
-        if (!rule.toc.url || rule.toc.url(location.href) !== url || rule.toc.url([...want][0]) !== url) continue; // (Import starts from the book, a watch from a chapter)
         const found = { chapterList: sel };
         const order = orderOf([...there.querySelectorAll(sel)].map((a) => ({ text: clean(a.textContent), href: a.getAttribute("href") })));
         const tried = tryListRule(found, order, there, url);
         tried.listUrl = listUrl;
         tried.post = post;
         tried.summary += ", asked for at " + url.replace(/^https?:\/\/[^/]+/, "") + (post ? " with a POST, as the page's script asks for it" : "");
-        const links = [...there.querySelectorAll(sel)].map((a) => { try { return new URL(a.getAttribute("href"), url).href; } catch (e) { return ""; } }).filter((u) => /^https?:/.test(u));
-        return { found, order, tried, url, links };
+        const entries = [...there.querySelectorAll(sel)].map((a) => { try { return { title: Rules.nameIn(a, tried.titleDrop), href: new URL(a.getAttribute("href"), url).href }; } catch (e) { return { href: "" }; } }).filter((e) => /^https?:/.test(e.href));
+        return { found, order, tried, url, links: entries.map((e) => e.href), entries };
       }
     }
     return null;
@@ -1299,8 +1763,41 @@
     return "";
   }
 
+  // The same, when the page's script puts the answer's rows in elements of its own (novelping.com: the answer's are li.chapter-list-item, the page's in ul.list-chapter
+  // columns): a selector made from where the list's links (`want`) are in the answer: a class their rows share, else the box around them all. It finds them and
+  // next to nothing else. "" when there is none.
+  function selectorOfLinks(doc, base, want) {
+    const addressOf = (a) => {
+      try {
+        return new URL(a.getAttribute("href") || "", base).href.split("#")[0];
+      } catch (e) {
+        return "";
+      }
+    };
+    const links = [...doc.querySelectorAll("a[href]")].filter((a) => want.has(addressOf(a)));
+    if (new Set(links.map(addressOf)).size < want.size * 0.8) return "";
+    const tries = [];
+    const mid = links[Math.floor(links.length / 2)];
+    for (let el = mid, depth = 0; el && el !== doc.body && depth < 5; depth++, el = el.parentElement) {
+      for (const c of stableClasses(el)) tries.push(el.tagName.toLowerCase() + "." + escapeCss(c) + (el === mid ? "" : " a"));
+    }
+    let box = mid.parentElement;
+    while (box && box !== doc.body && links.filter((a) => box.contains(a)).length < links.length * 0.9) box = box.parentElement;
+    if (box && box !== doc.body) tries.push(selectorFor(box, doc) + " a");
+    for (const sel of tries) {
+      let got = [];
+      try {
+        got = [...doc.querySelectorAll(sel)].map(addressOf);
+      } catch (e) {
+        continue;
+      }
+      const hit = new Set(got.filter((u) => want.has(u))).size;
+      if (hit >= want.size * 0.8 && got.filter((u) => !want.has(u)).length <= Math.max(2, got.length * 0.05)) return sel;
+    }
+    return "";
+  }
+
   // This page as the site sends it, before any script has run (what the extension will fetch): a document without its scripts, or null when it cannot be had.
-  let sentHtml = ""; // (this page as sent, its scripts in it: where a comic's script keeps the list of its pictures)
   async function pageAsSent() {
     const res = await fetch(location.href, { credentials: "include" }).catch(() => null);
     if (!res || !res.ok) return null;
@@ -1355,19 +1852,22 @@
   }
 
   // The data (JSON) this page loaded from its own site, fetched again: [{ url, data }], the latest first (what was opened last, like the whole list). At most 20.
-  let loadedCache = null;
   async function loadedData() {
     if (loadedCache) return loadedCache;
+    loadedPages = [];
     const out = [];
     const seen = new Set();
     const asked = performance.getEntriesByType("resource").filter((e) => e.initiatorType === "fetch" || e.initiatorType === "xmlhttprequest").reverse();
     for (const e of asked) {
       const url = String(e.name).split("#")[0];
-      if (out.length >= 20 || seen.has(url) || !Rules.sameSite(url, host)) continue;
+      if (out.length >= 20 || seen.has(url) || !Rules.sameSite(url, host) || /[?&]_rsc=/.test(url)) continue; // (_rsc: a page Next.js loads ahead for each link in view)
       seen.add(url);
       const res = await fetch(url, { credentials: "include", ...(typeof AbortSignal !== "undefined" && AbortSignal.timeout ? { signal: AbortSignal.timeout(8000) } : {}) }).catch(() => null);
       const text = res && res.ok ? await res.text().catch(() => "") : "";
-      if (!/^\s*[[{]/.test(text)) continue;
+      if (!/^\s*[[{]/.test(text)) {
+        if (/<(p|img|div|a|br)\b/i.test(text)) loadedPages.push({ url: res.url || url, html: text });
+        continue;
+      }
       try {
         out.push({ url: res.url || url, data: JSON.parse(text) });
       } catch (err) {
@@ -1381,10 +1881,10 @@
   // The chapter list in the data this page loaded, for the list the page shows (its links: `selector`), tried the way "Refresh chapters" will run it.
   // { dataList, summary } when it can be read, { partial } when the data holds only part of it, or null.
   async function listFromLoaded(selector) {
-    const entries = [...document.querySelectorAll(selector)].map((a) => ({ url: a.href, text: clean(a.textContent) })).filter((e) => /^https?:/.test(e.url));
+    const entries = [...document.querySelectorAll(selector)].map((a) => ({ url: a.href || a.getAttribute("data-p2pread-href"), text: clean(a.textContent) })).filter((e) => /^https?:/.test(e.url)); // (the second: a row that is no link, toc.rows)
     let best = null;
     for (const { url, data } of await loadedData()) {
-      const got = listFromData(data, url, entries);
+      const got = listFromData(data, url, entries, location.href);
       if (got && (!best || (best.partial && !got.partial) || (best.partial === got.partial && got.pairs > best.pairs))) best = got;
     }
     if (!best) return null;
@@ -1397,7 +1897,7 @@
         const res = await fetch(u.href, { credentials: "include" }).catch(() => null);
         const next = res && res.ok ? JSON.parse(await res.text()) : null;
         const items = next ? Rules.jsonAt(next, best.json.items || "") : null;
-        const first = Array.isArray(items) && items.length ? String(Rules.jsonAt(items[0], best.json.title) || "") : "";
+        const first = Array.isArray(items) && items.length ? String(Rules.nameAt(items[0], best.json.title) || "") : "";
         if (first && first !== g.first) {
           best.json = { ...best.json, page: g.name, ...(g.count ? { count: g.count } : { pages: g.pages }) };
           best.partial = false;
@@ -1407,21 +1907,29 @@
       }
     }
     if (best.partial) return { partial: best };
-    const spec = { host, toc: { json: best.json, listUrl: best.listUrl, ...(best.reverse ? { reverse: true } : {}) } };
-    const v = Rules.validate(spec, null);
-    if (!v.ok) return null;
-    const rule = Rules.toRule(v.spec, null);
-    const fromBook = rule.toc.url(location.href);
-    const address = fromBook || rule.toc.url(entries[0].url);
-    const res = address ? await fetch(address, { credentials: "include" }).catch(() => null) : null;
-    if (!res || !res.ok) return null;
-    const text = await res.text().catch(() => "");
-    const chapters = rule.toc.list(null, res.url || address, text);
-    const more = rule.toc.pages(null, res.url || address, text);
-    if (chapters.length < Math.min(5, best.shown)) return null;
+    const readBy = async (listUrl) => {
+      const spec = { host, toc: { json: best.json, listUrl, ...(best.reverse ? { reverse: true } : {}) } };
+      const v = Rules.validate(spec, null);
+      if (!v.ok) return null;
+      const rule = Rules.toRule(v.spec, null);
+      const fromBook = rule.toc.url(location.href);
+      const address = fromBook || rule.toc.url(entries[0].url);
+      const res = address ? await fetch(address, { credentials: "include" }).catch(() => null) : null;
+      if (!res || !res.ok) return null;
+      const text = await res.text().catch(() => "");
+      const chapters = rule.toc.list(null, res.url || address, text);
+      return chapters.length < Math.min(5, best.shown) ? null : { fromBook, chapters, more: rule.toc.pages(null, res.url || address, text) };
+    };
+    // (a time in the address, of the book's last change or of now, "cv=1798143624843", would keep this book's list as it is today: left out where the site does without)
+    const timeless = { ...best.listUrl, to: best.listUrl.to.replace(/([?&])[\w$-]+=1\d{9}(?:\d{3})?(?=&|$)/g, "$1").replace(/([?&])&+/g, "$1").replace(/[?&]$/, "") };
+    let read = timeless.to !== best.listUrl.to ? await readBy(timeless) : null;
+    if (read && read.chapters.length >= best.shown) best.listUrl = timeless;
+    else read = await readBy(best.listUrl);
+    if (!read) return null;
+    const { fromBook, chapters, more } = read;
     const bits = [(best.count || chapters.length) + " chapters" + (more.length ? " in " + (more.length + 1) + " parts" : ""), best.reverse ? "newest first" : "oldest first"];
     if (fromBook) bits.push("found from the book's address");
-    return { dataList: best, summary: bits.join(", ") };
+    return { dataList: best, summary: bits.join(", "), chapters, parts: more.length + 1 };
   }
 
   // The chapter's text in the data this page loaded, when the page as the site sends it does not have it: { dataText, summary } or null. Tried on the chapter
@@ -1450,13 +1958,91 @@
     const res = there ? await fetch(there, { credentials: "include" }).catch(() => null) : null;
     const read = res && res.ok ? await engine.fromHtml(await res.text().catch(() => ""), res.url || there) : null;
     if (!read || read.text.length < 200) return null;
-    return { dataText: v.spec.json, summary: best.url.replace(/^https?:\/\/[^/]+/, "") + " (" + best.field + ")" + (nextLink ? ", with the next chapter's address" : "") };
+    return { dataText: v.spec.json, length: best.length, summary: best.url.replace(/^https?:\/\/[^/]+/, "") + " (" + best.field + ")" + (nextLink ? ", with the next chapter's address" : "") };
+  }
+
+  // A chapter's json rule tried on the chapter beside it, as the engine will read it: -> { json, read } or null
+  async function tryChapterData(json, neighbour) {
+    const v = Rules.validate({ host, json }, null);
+    if (!v.ok) return null;
+    const engine = Rules.toRule(v.spec, null);
+    const there = neighbour ? engine.textUrl(neighbour) : null;
+    const res = there ? await fetch(there, { credentials: "include" }).catch(() => null) : null;
+    const read = res && res.ok ? await engine.fromHtml(await res.text().catch(() => ""), res.url || there) : null;
+    return read ? { json: v.spec.json, read } : null;
+  }
+  // A chapter's pictures (`shown`: those on the page) in what the page's script asked for: a list in the site's data, or the <img>s of a piece of a page.
+  // -> { data (the rule's json), urls } or null. Tried on the chapter next to it, whose pictures must be others.
+  async function picturesFromLoaded(shown, next, prev) {
+    if (!shown.length) return null;
+    const datas = await loadedData();
+    const tries = [];
+    for (const { url, data } of datas) {
+      const got = picturesInDataOf(data, url, shown);
+      if (got) tries.push({ url, count: got.count, json: { pictures: got.pictures, ...(got.picture ? { picture: got.picture } : {}), ...(got.prefix ? { prefix: got.prefix } : {}) }, urls: Rules.picturesInData(data, got, url), data });
+    }
+    const want = new Set(shown);
+    for (const { url, html } of loadedPages) {
+      const doc = new DOMParser().parseFromString(html.replace(/<script[\s\S]*?<\/script>/gi, ""), "text/html");
+      for (const sel of ["img", ...new Set([...doc.images].flatMap((i) => stableClasses(i).map((c) => "img." + escapeCss(c))))]) {
+        const urls = ImageChapter.urlsOf(doc, sel, url);
+        const back = urls.filter((u) => want.has(u)).length;
+        if (back < Math.min(3, want.size) || back < want.size * 0.6 || urls.length > want.size * 4 + 40) continue;
+        tries.push({ url, count: urls.length, json: { images: sel }, urls });
+        break;
+      }
+    }
+    tries.sort((a, b) => b.count - a.count);
+    for (const t of tries) {
+      const rule = dataUrlRule(location.href, t.url);
+      if (!rule) continue;
+      const nextLink = next && t.data ? nextFromData(t.data, t.url, rule, location.href, next) : "";
+      const tried = await tryChapterData({ match: rule.match, to: rule.to, ...t.json, ...(nextLink ? { next: nextLink } : {}) }, next || prev);
+      const others = tried && tried.read.urls ? tried.read.urls.filter((u) => !t.urls.includes(u)) : [];
+      if (!others.length) continue;
+      // (with a folder before the names, which could be this chapter's own: the next chapter's pictures are its own too, and one of them is there)
+      if (t.json.prefix && new URL(t.json.prefix).pathname !== "/" && (others.length < tried.read.urls.length / 2 || !(await pictureThere(others[0])))) continue;
+      return { data: tried.json, urls: t.urls };
+    }
+    return null;
+  }
+  function pictureThere(url) {
+    return new Promise((done) => {
+      const img = new Image();
+      img.onload = () => done(img.naturalWidth > 1);
+      img.onerror = () => done(false);
+      setTimeout(() => done(false), 8000);
+      img.src = url;
+    });
+  }
+  // A chapter's text in a piece of a page the script asked for: the smallest box in it that holds nearly all of what the page's box says (`said`)
+  async function textFromPages(said, next, prev) {
+    await loadedData();
+    const words = norm(said);
+    if (words.length < 300) return null;
+    const bits = [0.15, 0.5, 0.85].map((at) => words.slice(Math.floor(words.length * at), Math.floor(words.length * at) + 30).trim());
+    for (const { url, html } of loadedPages) {
+      const doc = new DOMParser().parseFromString(html.replace(/<script[\s\S]*?<\/script>/gi, ""), "text/html");
+      if (!bits.every((b) => norm(doc.body.textContent).includes(b))) continue;
+      let box = doc.body;
+      for (;;) {
+        const inner = [...box.children].find((c) => bits.every((b) => norm(c.textContent).includes(b)));
+        if (!inner) break;
+        box = inner;
+      }
+      const rule = dataUrlRule(location.href, url);
+      if (!rule) continue;
+      const tried = await tryChapterData({ match: rule.match, to: rule.to, selector: box === doc.body ? "body" : selectorFor(box, doc) }, next || prev);
+      if (tried && tried.read.text.length >= 200) return { dataText: tried.json, length: norm(box.textContent).length };
+    }
+    return null;
   }
 
   // Where a chapter's text is, for a site that sends its pages whole (what the add-on downloads chapters with): on a chapter's page, from this page as sent
   // (`sent`) and the chapter next to it (`neighbour`); on a book's page, from the first two chapters of its list. { selector, summary } or null; nothing when
   // the site's saved rule already finds the text (a selector the person set is kept).
-  async function chapterTextRule(sent, found, neighbour, thisOnly, listLinks) {
+  // `far`: a chapter far off in the list (the newest ones the book's page shows, when its list was only those), whose page the text's box must be on too.
+  async function chapterTextRule(sent, found, neighbour, thisOnly, listLinks, far) {
     const raws = new Map(); // a chapter's address -> its page as sent, scripts and all
     const fetchDoc = async (url) => {
       const res = await fetch(url, { credentials: "include" }).catch(() => null);
@@ -1470,6 +2056,7 @@
     let urlA = "";
     let urlB = "";
     let where = "";
+    let docC = null;
     if (thisOnly) {
       docA = sent;
       urlA = location.href;
@@ -1491,6 +2078,12 @@
       docA = await fetchDoc(urlA);
       docB = await fetchDoc(urlB);
       where = at ? "two chapters from the middle of its list" : "its first two chapters";
+      // (and one far from them: a site whose chapters were copied from several others has its text in another box in another part of the book)
+      const urlC = far && !links.includes(far) ? far : links.length >= 6 ? links[links.length - 1] : "";
+      if (urlC && urlC !== urlA && urlC !== urlB) {
+        docC = await fetchDoc(urlC).catch(() => null);
+        if (docC) where += " and one far from them";
+      }
     }
     if (urlA === location.href) raws.set(urlA, sentHtml);
     if (!docA || (!docB && !thisOnly)) return null;
@@ -1504,12 +2097,10 @@
       }
     }
     // (on a book's page, the selector must find nothing here: the book-recording script takes a page where it finds something for a chapter)
-    const got = textSelectorFor(docA, docB, found.next || found.prev ? null : document);
-    // (no chapter text, or a short one beside a run of pictures, a comic's notes or disclaimer (rawkuma.net: 974 characters beside 10 and 29 pictures): a comic,
-    // whose chapters are pictures)
+    const got = textSelectorFor(docA, docB, found.next || found.prev ? null : document, [docC]);
     const pics = imagesSelectorFor(docA, docB, location.href);
-    const comic = pics && Math.min(...pics.counts.filter((n, i) => i === 0 || docB)) >= 5 && (!got || Math.max(...got.sizes) < 1500);
-    if (!pics && (!got || Math.max(...got.sizes) < 1500)) {
+    const comic = comicOf(got, pics, !!docB, docA);
+    if (!pics && littleText(got)) {
       // no pictures in the pages as sent, and little or no text: a comic whose script draws its pictures from a list in the page (the rule is kept when the other
       // chapter's page has such a list too)
       const scripted = await scriptPicturesOn(raws.get(urlA) || "", urlA).catch(() => null);
@@ -1546,14 +2137,7 @@
     const picture = a && b ? pagePictureFor(a, b, gallery.urls[0], gallery.urls[1]) : null;
     if (!picture) return null;
     const pageUrl = location.href.split("#")[0];
-    let listUrl = null;
-    const wanted = Rules.listUrlRule(pageUrl, gallery.urls[0]);
-    if (wanted) {
-      const rule = Rules.toRule({ host, selector: "p", toc: { gallery: gallery.selector, listUrl: wanted } }, null);
-      const back = rule.toc.url ? rule.toc.url(gallery.urls[0]) : null;
-      if (back && back.split(/[?#]/)[0] === pageUrl.split(/[?#]/)[0]) listUrl = wanted;
-    }
-    return { selector: gallery.selector, count: gallery.count, images: picture.selector, listUrl };
+    return { selector: gallery.selector, count: gallery.count, images: picture.selector, listUrl: Rules.galleryHome(host, gallery.selector, pageUrl, gallery.urls[0]) };
   }
 
   (async () => {
@@ -1616,20 +2200,55 @@
       if (galleryFound) for (const f of ["chapterList", "pager", "next", "prev"]) delete found[f];
       else galleryNote = " The links to its " + gallery.count + " pages were found, but not one picture in the same place on its first two pages.";
     }
+    // A list of only some of the chapters (the latest 50 of 1,432) is not the book's list: the whole one is looked for on the page that has it, and without it
+    // there is no list (rather than one whose chapter 1383 is the library's chapter 1)
+    let farChapter = ""; // (one of the chapters that list shows, far from the first ones: where a chapter's text is is tried on it too)
+    let shortList = null;
+    // (a list the page's script fills in is not looked at here: what is in the site's data is, below, which says when it holds only part of the list)
+    let sentEarly = null;
+    if (found.chapterList && !found.pager && !galleryFound) sentEarly = await pageAsSent().catch(() => null);
+    if (found.chapterList && !found.pager && !galleryFound && (!sentEarly || present("chapterList", found.chapterList, sentEarly))) {
+      shortList = partOfList(found.chapterList, reply.picks && reply.picks.chapterCount);
+      if (shortList) {
+        const shown = [...document.querySelectorAll(found.chapterList)].map((a) => a.href).filter((u) => /^https?:/.test(u));
+        farChapter = shown[Math.floor(shown.length / 2)] || "";
+        shortList.found = { chapterList: found.chapterList };
+        delete found.chapterList;
+        skipped.chapterList = "only " + shortList.count + (shortList.total ? " of its " + shortList.total.toLocaleString("en") : "") + " chapters are listed here" + (shortList.later ? ", from chapter " + shortList.low : "") + ", and no page with all of them was found (open the page that lists them all and run this again)";
+      }
+    }
+    // (the page that lists them all, as the AI saw it: "Full index", "All chapters")
+    const fullListUrl = (() => {
+      const id = reply.picks && reply.picks.fullList;
+      try {
+        const a = id && selectors[id] ? document.querySelector(selectors[id]) : null;
+        const u = a && a.getAttribute("href") ? new URL(a.getAttribute("href"), location.href) : null;
+        return u && /^https?:$/.test(u.protocol) && u.hostname.replace(/^www\./, "") === host && u.href.split("#")[0] !== location.href.split("#")[0] ? u.href : null;
+      } catch (e) {
+        return null;
+      }
+    })();
     let fromListPage = null;
     if (!found.chapterList && !galleryFound) {
-      const there = listPageLink();
+      const there = fullListUrl || listPageLink();
       if (there) {
-        say("This page has no chapter list, only a link to the page that does. Reading " + there.replace(/^https?:\/\/[^/]+/, "") + "…");
+        say((skipped.chapterList && /^only \d/.test(skipped.chapterList) ? "This page lists only some of the chapters. Reading the whole list at " : "This page has no chapter list, only a link to the page that does. Reading ") + there.replace(/^https?:\/\/[^/]+/, "") + "…");
         fromListPage = await listFromListPage(there).catch(() => null);
         if (fromListPage) Object.assign(found, fromListPage.found);
       }
+    }
+    // (no whole list found: a list that starts at the book's first chapter, only some of them, is still kept, said to be short; one that starts later is not)
+    let shortNote = "";
+    if (shortList && !fromListPage && !shortList.later) {
+      Object.assign(found, shortList.found);
+      delete skipped.chapterList;
+      shortNote = " The chapter list has only the first " + shortList.count + " of its " + shortList.total.toLocaleString("en") + " chapters: the others were not found.";
     }
     // A page a script fills in: the list and the text found on it are not in the page the site sends (what the extension fetches), so the site's data is read instead.
     let fromData = null;
     let textData = null;
     let dataNote = "";
-    const sent = (found.chapterList && !fromListPage) || found.next || found.prev || chapterPage ? await pageAsSent().catch(() => null) : null;
+    const sent = (found.chapterList && !fromListPage) || found.next || found.prev || chapterPage ? sentEarly || (await pageAsSent().catch(() => null)) : null;
     if (sent && found.chapterList && !fromListPage && !present("chapterList", found.chapterList, sent)) {
       say("The chapter list is filled in by the page's script. Looking for it in the data the page loaded…");
       const got = await listFromLoaded(found.chapterList).catch(() => null);
@@ -1661,8 +2280,10 @@
     let textSel = null;
     if (!textData && !fromData && (found.next || found.prev || chapterPage || found.chapterList)) {
       say("Looking for where a chapter's text is…");
-      textSel = await chapterTextRule(sent, found, linkOf(found.next) || linkOf(found.prev), chapterPage, fromListPage && fromListPage.links).catch(() => null);
+      textSel = await chapterTextRule(sent, found, linkOf(found.next) || linkOf(found.prev), chapterPage, fromListPage && fromListPage.links, farChapter).catch(() => null);
     }
+    // (a list or a chapter's links found, and nothing says where a chapter's text is: said, as the rest is)
+    const textNote = !textSel && !textData && !fromData && !galleryFound && (found.chapterList || found.next || found.prev) ? " A chapter's text was not found in the same place on two of its chapters' pages." : "";
     const names = Object.keys(found);
     if (!names.length && !fromData && !textData && !textSel && !galleryFound) return say("The AI found none of the details, the chapter list or the chapter links on this page." + dataNote + galleryNote, "#ff9d8f");
     // the list's order is read from its own numbers when they say; Gemini's guess is only for lists whose entries carry none. Read on the page as the site
@@ -1674,11 +2295,13 @@
     if (tried) {
       if (!tried.pagesOk) delete found.pager;
     }
-    const before = await save(asRuleParts(found, order, { bookTitleDrop, ...(tried ? { listUrl: tried.listUrl, titleDrop: tried.titleDrop, post: !!tried.post } : {}), dataList: fromData && fromData.dataList, dataText: textData && textData.dataText, textSelector: textSel && textSel.selector, images: (textSel && textSel.images) || (galleryFound && galleryFound.images), scriptPictures: textSel && textSel.scriptPictures, gallery: galleryFound }));
-    const missing = Object.keys(KINDS).filter((f) => !found[f] && !((fromData || dataNote) && (f === "chapterList" || f === "pager")) && !(galleryFound && ["chapterList", "pager", "next", "prev"].includes(f))).map((f) => LABEL[f]);
-    const partial = !fromListPage && skipped.chapterList && /^only the latest/.test(skipped.chapterList) ? " The chapter list was left out: " + skipped.chapterList + "." : "";
+    const before = await save(asRuleParts(found, order, { bookTitleDrop, ...(tried ? { listUrl: tried.listUrl, titleDrop: tried.titleDrop, post: !!tried.post } : {}), dataList: fromData && fromData.dataList, dataText: textData && textData.dataText, textSelector: textSel && textSel.selector, nextPages: fromListPage && fromListPage.nextPages, images: (textSel && textSel.images) || (galleryFound && galleryFound.images), scriptPictures: textSel && textSel.scriptPictures, gallery: galleryFound }));
+    const missing = Object.keys(KINDS).filter((f) => !found[f] && !((fromData || dataNote) && (f === "chapterList" || f === "pager")) && !(galleryFound && ["chapterList", "pager", "next", "prev"].includes(f)) && !(f === "pager" && fromListPage && fromListPage.nextPages)).map((f) => LABEL[f]);
+    // (no list found, on a site that has a list rule already, built in or saved: that one is not changed, and Import to library reads the list with it)
+    const keptNote = !found.chapterList && !fromData && !galleryFound && window.__P2PREAD_DETECT_HAS_LIST ? " The chapter list rule this site already has is kept." : "";
+    const partial = !fromListPage && skipped.chapterList && /^only /.test(skipped.chapterList) ? " The chapter list was left out: " + skipped.chapterList + "." : "";
     const saved = Object.keys(found).map((f) => LABEL[f]).concat(galleryFound ? ["one chapter of " + galleryFound.count + " pages, a picture each"] : [], fromData ? ["chapter list (from the site's data)"] : [], textData ? ["chapter text (from the site's data)"] : [], textSel ? [textSel.images || textSel.scriptPictures ? "chapter pictures" : "chapter text"] : []);
-    say((dry ? "Found (a dry run: nothing saved) for " : "Found and saved for ") + host + ": " + saved.join(", ") + "." + (galleryFound ? " A page's picture: " + galleryFound.images + (galleryFound.listUrl ? "; this page is found from a page's address" : "") + "." : "") + (tried ? " Chapter list tried on " + (fromListPage ? "its own page" : "this page") + ": " + tried.summary + "." : "") + (fromData ? " Chapter list tried on the site's data: " + fromData.summary + "." : "") + (textData ? " Chapter text: " + textData.summary + "." : "") + (textSel ? (textSel.images || textSel.scriptPictures ? " Chapter pictures: " : " Chapter text: ") + textSel.summary + "." : "") + dataNote + galleryNote + (missing.length ? " Not on this page: " + missing.join(", ") + ". (The details and the chapter list are on a book's page; the next and previous links are on a chapter's page: run it there too.)" : "") + partial + (dry ? "" : " The book is being recorded again."), "#7ed17e");
+    say((dry ? "Found (a dry run: nothing saved) for " : "Found and saved for ") + host + ": " + saved.join(", ") + "." + (galleryFound ? " A page's picture: " + galleryFound.images + (galleryFound.listUrl ? "; this page is found from a page's address" : "") + "." : "") + (tried ? " Chapter list tried on " + (fromListPage ? "its own page" : "this page") + ": " + tried.summary + "." : "") + (fromData ? " Chapter list tried on the site's data: " + fromData.summary + "." : "") + (textData ? " Chapter text: " + textData.summary + "." : "") + (textSel ? (textSel.images || textSel.scriptPictures ? " Chapter pictures: " : " Chapter text: ") + textSel.summary + "." : "") + dataNote + galleryNote + textNote + shortNote + keptNote + (missing.length ? " Not on this page: " + missing.join(", ") + ". (The details and the chapter list are on a book's page; the next and previous links are on a chapter's page: run it there too.)" : "") + partial + (dry ? "" : " The book is being recorded again."), "#7ed17e");
     action.textContent = "Undo";
     action.hidden = dry; // (nothing to undo)
     action.onclick = async () => {

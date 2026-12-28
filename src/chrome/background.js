@@ -1,4 +1,4 @@
-importScripts("pay.js", "p2p-core.js", "term-match.js", "google-chapter.js", "gemini.js", "site-matches.js", "site-access.js", "referer.js", "image-chapter.js", "picture-limit.js", "access-offer.js", "fish-speech.js", "glossary-server.js", "wtr-terms.js", "base-glossary.js", "term-pool.js", "pool-hints.js", "pool-share.js", "raw-sources.js", "user-rules.js", "term-notes.js", "profile-model.js", "profile-translate.js", "lang-detect.js", "original-translate.js", "watcher.js", "book-visit.js", "notice-bg.js", "translate-ahead.js");
+importScripts("pay.js", "p2p-core.js", "term-match.js", "google-chapter.js", "gemini.js", "site-matches.js", "site-access.js", "referer.js", "image-chapter.js", "picture-limit.js", "access-offer.js", "import-open.js", "fish-speech.js", "glossary-server.js", "wtr-terms.js", "base-glossary.js", "term-pool.js", "pool-hints.js", "pool-share.js", "raw-sources.js", "user-rules.js", "term-notes.js", "profile-model.js", "profile-translate.js", "lang-detect.js", "original-translate.js", "watcher.js", "book-visit.js", "notice-bg.js", "translate-ahead.js");
 UserRules.start(chrome); // the rules the person added: read from storage here, handed to the offscreen document below
 
 const RAW_TEXT_VAR_CANDIDATES = ["txt_content"];
@@ -224,8 +224,7 @@ function handleMessage(message, sender, sendResponse) {
     // the popup's "Detect with AI": the script that asks Gemini is injected into the tab
     // (message.local: no Gemini, the page itself says where the chapter list is)
     // (message.book: the popup shows the page as a book's, Import to library runs from there: its many covers are not a comic's chapter)
-    chrome.scripting.executeScript({ target: { tabId: message.tabId }, func: (local, book) => { window.__P2PREAD_DETECT_LOCAL = !!local; window.__P2PREAD_DETECT_BOOK = !!book; }, args: [!!message.local, !!message.book] })
-      .then(() => chrome.scripting.executeScript({ target: { tabId: message.tabId }, files: ["user-rules.js", "book-detect.js"] })).then(() => sendResponse({ ok: true }), (e) => sendResponse({ error: e.message }));
+    startDetect(message.tabId, message).then(() => sendResponse({ ok: true }), (e) => sendResponse({ error: e.message }));
     return true;
   }
   if (message.type === "book:detect") {
@@ -240,6 +239,11 @@ function handleMessage(message, sender, sendResponse) {
   if (message.type === "site:fetch") {
     // a source site answered the extension's own request with 403 (its bot check): the page is asked for from inside a tab of the site
     BookVisit.fetchIn(message.url).then(sendResponse);
+    return true;
+  }
+  if (message.type === "site:shown" && (ownPage(sender) || sender.tab)) {
+    // a page read as a tab of its site shows it (a site rule's toc.shown and shown; Calibrate, trying a rule like that)
+    BookVisit.shown(message.url, message.want, message.press).then(sendResponse);
     return true;
   }
   if (message.type === "book:visit") {
@@ -298,6 +302,42 @@ function handleMessage(message, sender, sendResponse) {
     listGeminiModels().then((models) => sendResponse({ models }));
     return true;
   }
+  if (message.type === "calibrate:start" && ownPage(sender)) {
+    startCalibrate(Number(message.tabId), message.mode).then(() => sendResponse({ ok: true }), (e) => sendResponse({ error: e.message }));
+    return true;
+  }
+  // Calibrate's Save: what the extension itself reads with the rule, before it is kept (p2p-host.js tryRule)
+  if (message.type === "rule:try" && !message.target && sender.tab) {
+    ensureOffscreen().then(() => chrome.runtime.sendMessage({ target: "p2p-host", type: "rule:try", spec: message.spec, list: message.list, chapter: message.chapter, whole: message.whole, first: message.first }))
+      .then((r) => sendResponse(r || { error: "no answer" }), (e) => sendResponse({ error: e.message }));
+    return true;
+  }
+  // Calibrate, in its own page: what finds a list or a text the page's script fetches (book-detect.js, its finders only)
+  if (message.type === "calibrate:rows" && sender.tab) {
+    // (the rows of a list that are no links, with what says which chapter each is; or with their addresses put on them)
+    BookVisit.rowsIn(sender.tab.id, message.selector, message.rule).then((rows) => sendResponse({ rows }), (e) => sendResponse({ error: e.message }));
+    return true;
+  }
+  if (message.type === "calibrate:parts" && sender.tab) {
+    const target = { tabId: sender.tab.id };
+    chrome.scripting.executeScript({ target, func: () => { window.__P2PREAD_DETECT_PARTS = true; } })
+      .then(() => chrome.scripting.executeScript({ target, files: ["book-detect.js"] }))
+      .then(() => sendResponse({ ok: true }), (e) => sendResponse({ error: e.message }));
+    return true;
+  }
+  // Import › From a link on the library site: the link's page, in a tab already showing it or a new one, for Calibrate or Detect with AI (import-open.js)
+  if (message.type === "import:open" && ImportOpen.fromSite(sender)) {
+    const detect = message.what === "detect";
+    ImportOpen.tabFor(message.url, sender.tab)
+      .then(async (tab) => (detect ? startDetect(tab.id, await ImportOpen.detectOptions(tab.url || message.url)) : startCalibrate(tab.id, "book")))
+      .then(() => sendResponse({ ok: true }), (e) => sendResponse({ error: e.message, declined: !!e.declined }));
+    return true;
+  }
+  // the calibration of a novel's share link: handed to the site for one, or one from a link looked at and kept (import-open.js)
+  if (message.type === "import:rule" && ImportOpen.fromSite(sender)) {
+    ImportOpen.rule(message).then((result) => sendResponse({ result }), (e) => sendResponse({ error: e.message }));
+    return true;
+  }
   if (message.type === "startPicker") {
     chrome.storage.local
       .set({ __pickerField: message.field || "title" })
@@ -306,6 +346,28 @@ function handleMessage(message, sender, sendResponse) {
     return true;
   }
 }
+
+// Calibrate goes on across a site's pages: the tab it was started in gets it again on each page it loads, until it is saved or cancelled (calibrate.js keeps
+// the steps in storage.local.calibration and does nothing on another site's page)
+const CALIBRATE_FILES = ["raw-sources.js", "user-rules.js", "image-chapter.js", "calibrate-read.js", "calibrate-steps.js", "calibrate-selectors.js", "calibrate-list.js", "calibrate-behind.js",
+  "calibrate-chapter.js", "calibrate-bar.js", "calibrate-pages.js", "calibrate-ads.js", "calibrate-pick.js", "calibrate-save.js", "calibrate.js"];
+// Calibrate (calibrate.js): a new start in that tab ("book" or "chapter"); the tab is noted, so the steps go on on its next pages (below)
+const startCalibrate = (tabId, mode) => chrome.storage.local.set({ calibrateTab: tabId })
+  .then(() => chrome.scripting.executeScript({ target: { tabId }, func: (m) => { window.__P2PREAD_CAL_MODE = m; window.__p2preadCalibrate = false; }, args: [mode === "chapter" ? "chapter" : "book"] }))
+  .then(() => chrome.scripting.executeScript({ target: { tabId }, files: CALIBRATE_FILES }));
+// Detect with AI (book-detect.js) in that tab: { local (no Gemini: the page is only looked at), book (Import to library's: a page shown as a book's), hasList (the site has a list rule) }
+const startDetect = (tabId, o) => chrome.scripting.executeScript({ target: { tabId }, func: (local, book, hasList) => { window.__P2PREAD_DETECT_LOCAL = !!local; window.__P2PREAD_DETECT_BOOK = !!book; window.__P2PREAD_DETECT_HAS_LIST = !!hasList; }, args: [!!o.local, !!o.book, !!o.hasList] })
+  .then(() => chrome.scripting.executeScript({ target: { tabId }, files: ["user-rules.js", "book-detect.js"] }));
+// (as soon as the page can be read, not when the last of its pictures and ads is there: mangakatana.com's chapters were still loading after 45 seconds. A page says
+// "loading", its address and its title before it is "complete"; one that has the steps already is left alone)
+chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (!info.status && !info.url && !info.title) return;
+  chrome.storage.local.get(["calibrateTab", "calibration"]).then(async ({ calibrateTab, calibration }) => {
+    if (calibrateTab !== tabId || !calibration) return;
+    const [{ result: on } = {}] = await chrome.scripting.executeScript({ target: { tabId }, func: () => !!window.__p2preadCalibrate });
+    if (!on) await chrome.scripting.executeScript({ target: { tabId }, files: CALIBRATE_FILES });
+  }).catch(() => {});
+});
 
 // ---------- the novel sites, and the sites the person added ----------
 // This build asks for no novel site at install (site-access.js): what runs on a novel site's pages (the book recorder, the site's scripts, 69shuba's chapter index:
@@ -339,7 +401,7 @@ async function showAccessBadge() {
 }
 showAccessBadge();
 chrome.permissions.onAdded.addListener(showAccessBadge);
-chrome.tabs.onActivated.addListener(() => AccessOffer.offer()); // (a tab of the library site comes to the front while a site waits to be allowed)
+chrome.tabs.onActivated.addListener(() => { showAccessBadge(); AccessOffer.offer(); }); // (a tab of the library site comes to the front while a site waits to be allowed)
 chrome.permissions.onRemoved.addListener(showAccessBadge);
 
 // ---------- the sync with the library site's tab, and the fetching (in an offscreen document, which has a DOM; see p2p-host.js) ----------

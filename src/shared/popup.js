@@ -2,8 +2,8 @@
 //   Novel    a book's page: what was read from it (cover, title, author, chapters, text or pictures), Import to library or Detect with AI; one in your library: Open in
 //            library, Refresh details, Refresh chapters. A chapter's page: Translate and Listen in the page, nothing kept (a comic's: its pictures made again, comic-host.js)
 //   Library  your library: its numbers, the pictures kept
-// Fetching, translating and the notes on terms are done on the library site (its reader and novel pages), and so are the Gemini key, model and prompts
-// (Settings › Translation): the key is handed to this extension by the library's page in this browser (site-bridge.js "access").
+// Fetching, translating and the notes on terms are done on the library site (its reader and novel pages), and so are the Gemini key (Settings › Connect),
+// the model and the prompts (Settings › Translation): the key is handed to this extension by the library's page in this browser (site-bridge.js "access").
 (async function () {
   const ext = typeof browser !== "undefined" ? browser : chrome;
 
@@ -40,7 +40,7 @@
     }
   }
   async function runInTab(files, func, args) {
-    if (ext.scripting) {
+    if (ext.scripting && !ext.tabs.executeScript) {
       if (files) await ext.scripting.executeScript({ target: { tabId: tab.id }, files });
       const [{ result }] = await ext.scripting.executeScript({ target: { tabId: tab.id }, func, args: args || [] });
       return result;
@@ -50,7 +50,7 @@
     return results[0];
   }
   async function detectRawVarPresent() {
-    if (ext.scripting) {
+    if (ext.scripting && !ext.tabs.executeScript) {
       const [{ result }] = await ext.scripting.executeScript({
         target: { tabId: tab.id }, world: "MAIN",
         func: (candidates) => candidates.some((n) => typeof window[n] === "string" && window[n].trim().length > 0),
@@ -139,7 +139,7 @@
       $("detectHaveBtn").disabled = false;
       return;
     }
-    const r = await ext.runtime.sendMessage({ type: "startDetect", tabId: tab.id, local }).catch((err) => ({ error: err.message }));
+    const r = await ext.runtime.sendMessage({ type: "startDetect", tabId: tab.id, local, hasList: !!(rule && rule.toc) }).catch((err) => ({ error: err.message })); // (hasList: the site has a chapter list rule already, built in or saved)
     if (r && r.error) {
       $("detInfo").textContent = "Not run: " + r.error;
       $("detectBtn").disabled = false;
@@ -213,6 +213,82 @@
     setInterval(draw, 3000);
   }
 
+  // ---------- a calibration as text: someone else's pasted, this site's copied ----------
+  // (UserRules.readShared: only a rule's data is read from it, checked as any rule is.) It is saved for the site it names, whatever page is in front: the text may
+  // be pasted beside the chat it came in. The person's own, when it takes the place of one, can come back (UserRules.replace, putBack): the button is there on that
+  // site for as long as the pasted one is its rule, and right after Save over any page.
+  {
+    const mine = (h) => Object.values(UserRules.current()).find((e) => e && e.spec && UserRules.cleanHost(e.spec.host) === h);
+    const said = $("calSaid"), text = $("calText"), saveBtn = $("calSave"), copyBtn = $("calCopyBtn"), backBtn = $("calBackBtn");
+    let read = null; // what the box holds, read as it is typed: the browser's question has to come first in the click
+    const show = () => {
+      read = text.value.trim() ? UserRules.readShared(text.value) : null;
+      saveBtn.disabled = !(read && read.ok);
+      saveBtn.textContent = read && read.ok && mine(read.spec.host) ? "Replace yours" : "Save";
+      said.textContent = !read ? "" : read.ok ? read.spec.host + ": " + UserRules.holds(read.spec) : read.errors.length ? "Can't be used: " + read.errors[0].message : "No calibration in this text";
+      said.classList.toggle("warn-text", !!read && (!read.ok || (onPage && read.spec.host !== hostname)));
+    };
+    const open = (yes) => {
+      $("calPaste").hidden = !yes;
+      text.value = "";
+      show();
+      if (yes) text.focus();
+    };
+    $("calPasteBtn").onclick = () => open($("calPaste").hidden);
+    $("calCancel").onclick = () => open(false);
+    text.oninput = show;
+    const dropSteps = async (host) => { // (steps begun on the page: their bar goes)
+      const { calibration } = await ext.storage.local.get("calibration");
+      if (calibration && calibration.host === host) await ext.storage.local.remove(["calibration", "calibrateTab"]);
+    };
+    // the page read again with the rule now saved for a site, and what to say then
+    const again = (host, say) => {
+      sessionStorage.setItem("calSaved", JSON.stringify({ host, say }));
+      location.reload();
+    };
+    saveBtn.onclick = async () => {
+      const spec = read.spec;
+      const asked = SiteAccess.ALWAYS.test(spec.host) ? true : SiteAccess.request(["https://*." + spec.host + "/*"], ext);
+      // (kept before the answer: the question may close the popup, and a site not allowed has its Allow at the top of the popup)
+      await UserRules.replace(ext, spec);
+      await dropSteps(spec.host);
+      await asked;
+      again(spec.host, "Saved for " + spec.host);
+    };
+    const saved = JSON.parse(sessionStorage.getItem("calSaved") || "null");
+    sessionStorage.removeItem("calSaved");
+    if (saved) said.textContent = saved.say;
+    const own = onPage && mine(hostname);
+    const ownText = own ? UserRules.shareText(own.spec) : "";
+    copyBtn.hidden = !ownText;
+    // (two in a row: the first alone in its row when they are an odd number)
+    const layOut = () => {
+      const shown = [...(onPage ? [$("calibrateBtn")] : []), $("calPasteBtn"), ...[copyBtn, backBtn].filter((b) => !b.hidden)];
+      shown.forEach((b, i) => b.classList.toggle("whole", !i && shown.length % 2 === 1));
+    };
+    layOut();
+    const backHost = saved ? saved.host : onPage ? hostname : "";
+    if (backHost) UserRules.aside(ext, backHost).then((was) => {
+      backBtn.hidden = !was;
+      backBtn.title = "Your calibration for " + backHost + " was replaced";
+      layOut();
+    });
+    backBtn.onclick = async () => {
+      backBtn.disabled = true;
+      try {
+        await UserRules.putBack(ext, backHost);
+        await dropSteps(backHost);
+        again(backHost, "Yours is back for " + backHost);
+      } catch (e) {
+        said.textContent = "Not put back: " + e.message;
+      }
+    };
+    copyBtn.onclick = async () => {
+      copyBtn.textContent = await navigator.clipboard.writeText(ownText).then(() => "Copied", () => "Couldn't copy");
+      setTimeout(() => { copyBtn.textContent = "Copy calibration"; }, 1600);
+    };
+  }
+
   // ---------- the page: nothing more without one ----------
   const novelNameEl = $("novelName");
   const pageTitleEl = $("pageTitle");
@@ -222,8 +298,23 @@
     novelNameEl.textContent = pageTitleEl.textContent = "Not read";
     pageNote.textContent = "Open a novel's page or one of its chapters.";
     $("siteRuleBtn").hidden = true;
+    $("calibrateBtn").hidden = true;
     return;
   }
+
+  // Calibrate (calibrate.js): the site's rule picked step by step on the page, each pick tried on the page as downloaded. A chapter's page starts at its text.
+  // The site is asked for first, straight from the click (Firefox refuses after an await): the wizard downloads the page, and goes on on the site's other pages.
+  $("calibrateBtn").onclick = async () => {
+    const granted = SiteAccess.ALWAYS.test(hostname) ? true : await ext.permissions.request({ origins: ["https://*." + hostname + "/*"] }).catch(() => false);
+    if (!granted) return;
+    const mode = $("chapterView").hidden ? "book" : "chapter";
+    const r = await ext.runtime.sendMessage({ type: "calibrate:start", tabId: tab.id, mode }).catch((e) => ({ error: e.message }));
+    if (r && r.error) {
+      $("detInfo").textContent = "Not started: " + r.error;
+      return;
+    }
+    window.close();
+  };
 
   // The page where the person adds a rule of their own for this site (it opens with the site's address filled in).
   $("siteRuleBtn").onclick = () => {
@@ -279,12 +370,16 @@
   // ---------- Novel: what the page is ----------
   const str = (v) => (typeof v === "string" && v.trim() ? v.trim() : "");
   // (a site with only the book's parts saved, from "Detect with AI" on its book's page, has no chapter rule: its saved parts are used the same)
-  const saved = Object.values((await ext.storage.local.get(UserRules.KEY))[UserRules.KEY] || {}).find((e) => e && e.enabled !== false && e.spec && UserRules.cleanHost(e.spec.host) === hostname);
+  const kept = Object.values((await ext.storage.local.get(UserRules.KEY))[UserRules.KEY] || {}).find((e) => e && e.enabled !== false && e.spec && UserRules.cleanHost(e.spec.host) === hostname);
+  const saved = kept && { ...kept, spec: UserRules.partAt(kept.spec, tab.url) };
   const partsRule = rule || (saved && (saved.spec.book || saved.spec.toc) ? { book: saved.spec.book, toc: saved.spec.toc } : null);
   const book = (partsRule && partsRule.book) || {};
   const toc = (partsRule && partsRule.toc) || {};
   const contentSelectors = await getBucket("contentSelectors");
-  const comicSite = !!(rule && (rule.images || rule.pictures || rule.scriptPictures));
+  // (textToo: a comics site with novels too, the person's rule being for a novel: a comic's page is one the built-in rule knows the book of)
+  const builtIn = rule && rule.textToo ? RawSources.rawRule(hostname) : null;
+  const itsComic = !!(builtIn && builtIn.toc && typeof builtIn.toc.url === "function" && builtIn.toc.url(tab.url));
+  const comicSite = !!(rule && (rule.images || (rule.pictures && (!rule.textToo || itsComic)) || rule.scriptPictures));
   const sel = {
     title: str(book.title), titleDrop: str(book.titleDrop), author: str(book.author), description: str(book.description), cover: str(book.cover),
     list: str(toc.list) || str(saved && saved.spec.toc && saved.spec.toc.list), listBuiltIn: !!(toc.list || toc.boxes || toc.parse) && !str(toc.list) && !(saved && saved.spec.toc && str(saved.spec.toc.list)) && !str(toc.gallery),
@@ -347,6 +442,17 @@
     }
     let pictures = [];
     let lone = [];
+    // the chapters under this page's own address (/manga/<book> and its /manga/<book>/chapter-19), whatever the links to them say first ("<the book's name> Chapter 19",
+    // manganato.gg): a book's page. A comic's page has links under its address too, to its pages: those name no chapter.
+    const under = location.pathname.replace(/\.\w+$|\/+$/, "") + "/";
+    const ownChapters = under === "/" ? 0 : new Set([...document.querySelectorAll("a[href]")].filter((a) => {
+      if (a.origin !== location.origin || !a.pathname.startsWith(under)) return false;
+      const rest = a.pathname.slice(under.length);
+      return /\d/.test(rest) && (/(?:^|[^a-z])(?:chapter|chap|ch|episode|ep)s?[\s._/-]*\d|第\s*[\d一二三四五六七八九十百千零〇两]+\s*[章回话話集]/i.test(rest + " " + a.textContent) ||
+        /^\s*\d+(?:\.\d+)?\s*[-–—:]\s*\p{L}/u.test(a.textContent)); // ("14.5 - DIY Collage": danke.moe, whose volume covers look like a chapter's pictures)
+    }).map((a) => a.pathname)).size;
+    // the links on the page that name a chapter (a book's page has a run of them, whatever its pictures are: weebcentral.com's, of a cover and no text to speak of)
+    const chapterLinks = new Set([...document.querySelectorAll("a[href]")].filter((a) => /^\s*(?:chapter|chap|ch|episode|ep)\b\.?\s*\d|^\s*第\s*[\d一二三四五六七八九十百千零〇两]+\s*[章回话話集]|^\s*\d+(?:\.\d+)?\s*[-–—:]\s*\p{L}/iu.test(a.textContent) && a.getClientRects().length).map((a) => a.href)).size;
     try {
       // a chapter this extension has translated in its page: its pictures are the ones made now (blob: addresses, the lazy-loading attributes taken off), so the addresses
       // it was given are the chapter's pictures
@@ -371,9 +477,9 @@
       }
     } catch (e) { /* none */ }
     return {
-      title: orStandard(part(s.title, "og:novel:book_name", s.titleDrop), "title"), heading: window.BookCapture && window.BookCapture.headingTitle ? window.BookCapture.headingTitle(document).slice(0, 160) : "", author: orStandard(part(s.author, "og:novel:author"), "author"), description: part(s.description, "og:description").found ? part(s.description, "og:description") : orStandard(((d) => (d.length >= 30 ? { found: true, text: d.slice(0, 160) } : { found: false }))(((document.querySelector('meta[name="description"]') || {}).content || "").trim()), "description"),
+      title: orStandard(part(s.title, "og:novel:book_name", s.titleDrop), "title"), heading: window.BookCapture && window.BookCapture.headingTitle ? window.BookCapture.headingTitle(document).slice(0, 160) : "", named: window.BookCapture && window.BookCapture.pageBook ? ((window.BookCapture.pageBook(document, location.href) || {}).rawTitle || "").slice(0, 160) : "", author: orStandard(part(s.author, "og:novel:author"), "author"), description: part(s.description, "og:description").found ? part(s.description, "og:description") : orStandard(((d) => (d.length >= 30 ? { found: true, text: d.slice(0, 160) } : { found: false }))(((document.querySelector('meta[name="description"]') || {}).content || "").trim()), "description"),
       cover: coverUrl ? { found: true, url: coverUrl } : { found: false }, list, gallery, galleryHere, contentChars: content.length, words: cjk > content.length / 3 ? cjk : content.split(/\s+/).filter(Boolean).length,
-      pictures, lone, bookLink, readUrl: meta("og:novel:read_url"), listPages, ruleText
+      pictures, lone, chapterLinks, ownChapters, bookLink, readUrl: meta("og:novel:read_url"), listPages, ruleText
     };
   };
   const found = await runInTab(["site-selectors.js", "image-chapter.js", "book-capture.js"], probe, [sel, GENERIC_SELECTORS, MIN_CONTENT_LENGTH]).catch(() => null);
@@ -424,9 +530,34 @@
     const listed = scripts ? UserRules.scriptPicturesFor(scripts, shownNow, tab.url) : null;
     if (listed && listed.count > shownNow.length) found.pictures = UserRules.picturesInScript(scripts, listed.scriptPictures, tab.url);
   }
-  // the chapters a site's rule reads in code (a list a script of the page holds as data: royalroad.com's window.chapters), counted on this page as it is now; 0 when the
-  // list is on another page (the rule reads it there)
-  if (sel.listBuiltIn && !found.list) {
+  // the list a rule reads is on a page of its own (novelfire.net's <book>/chapters): none of its chapters are on this page, and that is not a list missing
+  const listElsewhere = (() => {
+    const at = (sel.list || sel.listBuiltIn) && RawSources.tocFor(tab.url);
+    if (!at || !at.url) return false;
+    const page = (u) => { try { const x = new URL(u); return x.origin + x.pathname.replace(/\/+$/, ""); } catch (e) { return u; } };
+    return page(at.url) !== page(tab.url);
+  })();
+  // the list's other pages as the site's rule reads them (a page menu, page numbers: how many; a next-page link: that there are more), from this page: a list the
+  // rule reads whole is not "page 1 of 2" (oop.tw shows one link to ?p=2 and its 13 pages in a menu)
+  let rulePages = null;
+  if (found && found.list && !listElsewhere) {
+    const at = RawSources.tocFor(tab.url);
+    if (at && typeof at.rule.toc.pages === "function" && !at.rule.toc.data) {
+      const html = await runInTab(null, () => document.documentElement.outerHTML).catch(() => "");
+      try {
+        // (a page 1 under another name, ?p=1, is this one)
+        const firstOf = (u) => { const x = new URL(u); x.hash = ""; for (const k of [...x.searchParams.keys()]) if (/^(pg|page|paged|p)$/i.test(k) && x.searchParams.get(k) === "1") x.searchParams.delete(k); return x.href; };
+        const here = firstOf(tab.url);
+        const urls = html ? at.rule.toc.pages(new DOMParser().parseFromString(RawSources.stripScripts(html), "text/html"), tab.url, html) || [] : [];
+        const others = new Set(urls.map(firstOf).filter((u) => u !== here));
+        if (others.size) rulePages = at.rule.toc.chain ? { more: true } : { count: others.size + 1 };
+      } catch (e) { /* the rule's pages are not on this page */ }
+    }
+  }
+  // the chapters a site's rule reads in code (a list a script of the page holds as data: royalroad.com's window.chapters), counted on this page as it is now; not
+  // when the list is on another page (the rule reads it there; here it would count other links: novelping.com's rule, run on its book's page, counted the 48
+  // links of the site's genre menu)
+  if (sel.listBuiltIn && !found.list && !listElsewhere) {
     const listRule = RawSources.tocFor(tab.url);
     if (listRule && typeof listRule.rule.toc.list === "function" && typeof listRule.rule.toc.parse !== "function") {
       const html = await runInTab(null, () => document.documentElement.outerHTML).catch(() => "");
@@ -435,13 +566,6 @@
       } catch (e) { /* the page is not the list */ }
     }
   }
-  // the list a rule reads is on a page of its own (novelfire.net's <book>/chapters): none of its chapters are on this page, and that is not a list missing
-  const listElsewhere = (() => {
-    const at = (sel.list || sel.listBuiltIn) && RawSources.tocFor(tab.url);
-    if (!at || !at.url) return false;
-    const page = (u) => { try { const x = new URL(u); return x.origin + x.pathname.replace(/\/+$/, ""); } catch (e) { return u; } };
-    return page(at.url) !== page(tab.url);
-  })();
   // (what the page is goes by what is on it: a rule that can read the site's list says nothing of this page, whose chapters are not here; and a chapter's page may name
   // its book's author, cover and a description too (royalroad.com's): where the site's rule finds a chapter's text and not the book's title, it is a chapter)
   const listHere = found.list > 0 || found.gallery > 0 || !!found.readUrl;
@@ -450,12 +574,14 @@
   // a book's page whose title nothing names (no title selector, no metadata: the built-in Madara-theme sites, wuxiaworld.site): its h1, as the page's own title carries
   // it (BookCapture.headingTitle; only once the page is a book's by its other parts: a chapter's h1 is carried by its page's title too)
   if (bookPage && !found.title.found && found.heading) found.title = { found: true, text: found.heading };
+  // The name a page is imported under: any page with a title can be (its heading, or its own title, when nothing says it is a book: BookCapture.pageBook)
+  const bookTitle = found.title.found ? found.title : found.named ? { found: true, text: found.named } : found.title;
   // a page of one big picture and no text is a picture chapter too (the translator reads that one picture); on a book's page that picture is its cover
-  const lonePage = !found.galleryHere && !bookPage && found.pictures.length < 3 && found.contentChars < MIN_CONTENT_LENGTH && found.lone.length >= 1;
+  const lonePage = !found.galleryHere && !bookPage && found.pictures.length < 3 && found.contentChars < MIN_CONTENT_LENGTH && found.lone.length >= 1 && !(found.chapterLinks >= 5 || found.ownChapters >= 5);
   if (lonePage) found.pictures = found.lone;
   let comic = comicSite || found.pictures.length >= 3 || lonePage;
   // the person can say otherwise (foot of the tab): what the page looks like only picks which view opens first
-  const looksChapter = !found.galleryHere && (found.contentChars >= MIN_CONTENT_LENGTH || found.pictures.length >= 3 || lonePage || (comicSite && found.pictures.length > 0)) && !bookPage;
+  const looksChapter = !found.galleryHere && (found.contentChars >= MIN_CONTENT_LENGTH || found.pictures.length >= 3 || lonePage || (comicSite && found.pictures.length > 0)) && !bookPage && !(found.ownChapters >= 5);
   // What the page is, as the person says (the switch at the top: Details, Text, Pictures); what it looks like only picks the one that opens first
   const kindSeg = $("kindSeg");
   // The pictures on a page that none were found on by the page's own list or its large pictures one under another: every picture laid out wide enough to be a page of a comic
@@ -496,10 +622,17 @@
     if (!r || r.error) throw new Error((r && r.error) || "no answer");
     return r.result;
   };
-  // the library site (where site-bridge.js runs): Open in library searches it for the book
-  const siteBase = (((ext.runtime.getManifest().content_scripts || []).find((c) => (c.js || []).includes("site-bridge.js")) || { matches: [] }).matches
-    .map((m) => m.replace(/\*$/, "")).find((m) => m.startsWith("https://heavenlydao.com/")) || "https://heavenlydao.com/");
-  const openInLibrary = (title) => { ext.tabs.create({ url: siteBase + "#/search/" + encodeURIComponent(title || "") }); window.close(); };
+  // the library site
+  const siteBase = "https://heavenlydao.com/";
+  // A build for working on it (build.js --dev) has the dev site among the addresses site-bridge.js runs on: its library is opened there. With the stores' extension in
+  // the same browser, heavenlydao.com shows that one's library, not this one's
+  const devSite = (((ext.runtime.getManifest().content_scripts || []).find((c) => (c.js || []).includes("site-bridge.js")) || { matches: [] }).matches
+    .find((m) => m.startsWith("https://dev.")) || "").replace(/\*$/, "");
+  // -> the address of the site last seen to have the window for Import to library (importSite: site-bridge.js "imports"), "" when none was; a dev build's is never heavenlydao.com
+  const windowSite = async () => {
+    const { importSite } = await ext.storage.local.get("importSite");
+    return devSite && (!importSite || importSite.startsWith(siteBase)) ? devSite : importSite || "";
+  };
   const pageUrl = tab.url.split("#")[0];
   // (as book-capture.js names it: its site and path, and the query's book number when the path has none; a site novel by its id, as its capture saves it)
   const bookIdOf = (url) => { const w = new URL(url).hostname === "wtr-lab.com" && WtrTerms.parseWtrUrl(url); return w ? "wtr-lab:" + w.rawId : BookCapture.bookIdOf(url); };
@@ -509,6 +642,23 @@
     return Promise.race([asked, SiteAccess.has(url, ext).then((h) => h || asked)]).catch(() => false);
   };
   const inLibrary = async (url) => { const r = await libCall("api", "GET", "/api/novels?fields=card&ids=" + encodeURIComponent(bookIdOf(url))).catch(() => null); return ((r && r.novels) || [])[0] || null; };
+  // the book's chapter list as the library read it (from its list page, or another page of the same book), or null
+  const listIndexOf = async (url) => { const r = await libCall("api", "GET", "/api/chapter-index?url=" + encodeURIComponent(url)).catch(() => null); return ((r && r.indexes) || [])[0] || null; };
+  // The novel's own page on the site, "#/n/<number>/<its title as words>" (site/app.js novelLink). The number is made from the novel's book (Chapters.numIdOf, the
+  // site's own code): the key of the list the library read for it (what the site names the novel by once its list is in), else its record ("record:<id>", before
+  // then); a novel of the translation site by its id. Without the site's code: its search.
+  const slugOf = (title) => String(title || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80).replace(/-+$/, "") || "novel";
+  async function openNovel(title, listUrl) {
+    const id = bookIdOf(pageUrl);
+    let num = "";
+    if (/^wtr-lab:/.test(id)) num = encodeURIComponent(id);
+    else if (typeof Chapters !== "undefined" && Chapters.numIdOf) {
+      const index = await listIndexOf(listUrl || pageUrl);
+      num = Chapters.numIdOf(index && index.key ? index.key : "record:" + id);
+    }
+    ext.tabs.create({ url: ((await windowSite()) || siteBase) + (num ? "#/n/" + num + "/" + slugOf(title) : "#/search/" + encodeURIComponent(title || "")) });
+    window.close();
+  }
 
   // ---------- a book's page ----------
   async function drawBook() {
@@ -520,32 +670,42 @@
       d.append(k, Object.assign(document.createElement("span"), { className: "v" + (r.found ? (big ? " big" : "") : " no"), textContent: r.found ? r.text : "Not found" }));
       return d;
     };
-    const chapters = found.gallery ? { found: true, text: "1 · " + found.gallery.toLocaleString() + " pictures" } : found.list ? { found: true, text: found.list.toLocaleString() + (found.listPages > 1 ? " · page 1 of " + found.listPages : "") } : listElsewhere || found.readUrl ? { found: true, text: "On the list page" } : sel.listBuiltIn ? { found: true, text: "Read by the site's rule" } : { found: false };
+    const pagesSaid = rulePages ? (rulePages.count ? " · " + rulePages.count + " pages" : " · more pages") : found.listPages > 1 ? " · page 1 of " + found.listPages : "";
+    const chapters = found.gallery ? { found: true, text: "1 · " + found.gallery.toLocaleString() + " pictures" } : found.list ? { found: true, text: found.list.toLocaleString() + pagesSaid } : listElsewhere || found.readUrl ? { found: true, text: "On the list page" } : sel.listBuiltIn ? { found: true, text: "Read by the site's rule" } : { found: false };
     const pictureBook = comic || found.gallery > 0 || found.galleryHere > 0;
-    parts.replaceChildren(row("Title", found.title, true), row("Author", found.author), row("Chapters", chapters), row("Chapters are", { found: !!partsRule || pictureBook || !!wtrNovel, text: pictureBook ? "Pictures" : "Text" }));
+    const chaptersRow = row("Chapters", chapters);
+    parts.replaceChildren(row("Title", bookTitle, true), row("Author", found.author), chaptersRow, row("Chapters are", { found: !!partsRule || pictureBook || !!wtrNovel, text: pictureBook ? "Pictures" : "Text" }));
     // a title that is not in English, put into English beside it: the name Import to library saves it under (each title is translated once and kept: the
     // background's translateTitle; book-capture.js asks the same for the book's title)
     const titleV = parts.querySelector(".v.big");
-    if (titleV && found.title.found && /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Cyrillic}\p{Script=Arabic}\p{Script=Thai}\p{Script=Hebrew}\p{Script=Devanagari}]/u.test(found.title.text)) {
-      googleTranslate(found.title.text).then((en) => { if (en && en !== found.title.text) titleV.append(Object.assign(document.createElement("small"), { className: "muted", textContent: "  " + en })); });
+    if (titleV && bookTitle.found && /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Cyrillic}\p{Script=Arabic}\p{Script=Thai}\p{Script=Hebrew}\p{Script=Devanagari}]/u.test(bookTitle.text)) {
+      googleTranslate(bookTitle.text).then((en) => { if (en && en !== bookTitle.text) titleV.append(Object.assign(document.createElement("small"), { className: "muted", textContent: "  " + en })); });
     }
     const cover = $("bkCover");
     if (found.cover.found) { cover.style.backgroundImage = "url(" + JSON.stringify(found.cover.url) + ")"; cover.classList.add("has"); }
     $("bkCoverMark").textContent = (found.cover.found ? "✓ " : "✗ ") + "Cover";
     // (a list over several pages is not read whole from this page: Detect with AI finds its pagination, and reads every page)
-    const low = !found.title.found || bookParts < 2 || found.listPages > 1;
+    const low = !found.title.found || bookParts < 2 || (found.listPages > 1 && !rulePages);
     $("importBtn").className = low ? "" : "btn-primary";
     $("detectBtn").className = low ? "btn-primary" : "";
-    $("importBtn").disabled = !found.title.found;
+    $("importBtn").disabled = !bookTitle.found;
     $("importBtn").onclick = () => importBook();
     const have = await inLibrary(pageUrl);
     $("bkInLib").hidden = $("bkHave").hidden = !have;
     $("bkNew").hidden = !!have;
     if (have) {
-      $("openLibBtn").onclick = () => openInLibrary(have.title);
+      $("openLibBtn").onclick = () => openNovel(have.title, have.listUrl);
+      // the chapters as the library read them (every page of the list), in place of what this page shows
+      listIndexOf(have.listUrl || pageUrl).then((index) => {
+        const n = index && Array.isArray(index.chapters) ? index.chapters.length : 0;
+        const v = chaptersRow.querySelector(".v");
+        if (n && v && !found.gallery) { v.textContent = n.toLocaleString(); v.className = "v"; chaptersRow.querySelector(".mk").className = "mk ok"; chaptersRow.querySelector(".mk").textContent = "✓"; }
+      });
       $("detailsBtn").onclick = () => refresh("details", pageUrl, have.title);
       $("chaptersBtn").onclick = () => refresh("list", have.listUrl || pageUrl, have.title);
     }
+    // (for another script of the popup: the book's page as it was read, and whether it is in the library)
+    document.dispatchEvent(new CustomEvent("popup:book", { detail: { tabId: tab.id, url: pageUrl, found, have: have || null, comic: pictureBook } }));
   }
   // Refresh details (the book's page read again) or Refresh chapters (its list read again), as the library's own buttons ask
   async function refresh(kind, url, title) {
@@ -562,13 +722,42 @@
     }
     btn.disabled = false;
   }
-  // Import to library: the book recorded from this tab (book-capture.js, the person said it is a book's page), then its chapter list read into the library
+  // No rule for this site's list: it is found from the page itself (no Gemini: book-detect.js guessPicks) when the list is on this page, and saved as the site's rule
+  async function findList(chapters) {
+    chapters("run", "Finding the chapter list", 0.15);
+    const started = await ext.runtime.sendMessage({ type: "startDetect", tabId: tab.id, local: true, book: true }).catch((e) => ({ error: e.message }));
+    const ruleSaved = async () => Object.values((await ext.storage.local.get(UserRules.KEY))[UserRules.KEY] || {}).some((e) => e && e.enabled !== false && e.spec && UserRules.cleanHost(e.spec.host) === hostname && e.spec.toc && (e.spec.toc.list || e.spec.toc.json || e.spec.toc.gallery));
+    let has = false;
+    // (over when the rule is there, or when the look at the page is: its bar no longer runs)
+    const looking = () => runInTab(null, () => { const b = document.getElementById("gemini-detect-bar"); return !!b && !!b.dataset.running; }).catch(() => false);
+    for (let i = 0; started && !started.error && !has && i < 60; i++) {
+      await new Promise((ok) => setTimeout(ok, 750));
+      const on = i < 2 || (await looking());
+      has = await ruleSaved();
+      if (!on) break;
+    }
+    return has;
+  }
+  // The window opened on the site that has it (windowSite) -> whether it was. What this page says goes along (importSeen), for a
+  // site that refuses the window's own request. A page with no list is a book with no chapters: the window has Detect with AI and Calibrate
+  async function openImportWindow(chapters) {
+    const site = await windowSite();
+    if (!site || wtrNovel) return false; // (a novel of the translation site has no window: its page there is read from the site's data)
+    if (!RawSources.tocFor(pageUrl) && (!found.readUrl || found.readUrl.split("#")[0] === pageUrl)) await findList(chapters);
+    const text = (r) => (r && r.found ? r.text || "" : "");
+    await ext.storage.local.set({ importSeen: { url: pageUrl, title: text(bookTitle), author: text(found.author), cover: (found.cover.found && found.cover.url) || "", synopsis: text(found.description), at: Date.now() } });
+    await ext.tabs.create({ url: site + "#/import/page/" + encodeURIComponent(pageUrl) });
+    window.close();
+    return true;
+  }
+  // Import to library: the library's From a link window over this page's address (openImportWindow); where the site has no such window, or can't read this page's
+  // list, the book recorded from this tab (book-capture.js, the person said it is a book's page), then its chapter list read into the library
   async function importBook() {
     const asked = allowedNow(tab.url);
     $("bookView").hidden = true;
     kindSeg.hidden = true;
     $("importView").hidden = false;
-    $("imTitle").textContent = found.title.text || novelNameEl.textContent;
+    $("imTitle").textContent = bookTitle.text || novelNameEl.textContent;
     $("imAuthor").textContent = found.author.found ? found.author.text : "";
     if (found.cover.found) { $("imCover").style.backgroundImage = "url(" + JSON.stringify(found.cover.url) + ")"; $("imCover").classList.add("has"); }
     const steps = $("imSteps");
@@ -596,6 +785,7 @@
     const details = step("Details"), chapters = step("Chapters");
     try {
       if (!(await asked)) throw Object.assign(new Error(hostname + " is not allowed"), { at: details });
+      if (await openImportWindow(chapters)) return;
       details("run");
       if (wtrNovel) { // (the site's data: its details, then its whole list in one request)
         const meta = { novelName: found.title.text };
@@ -607,7 +797,7 @@
         $("imHead").textContent = "Imported";
         $("imInLib").hidden = false;
         $("imOpen").hidden = false;
-        $("imOpen").onclick = () => openInLibrary(found.title.text);
+        $("imOpen").onclick = () => openNovel(found.title.text);
         return;
       }
       const r = await ext.runtime.sendMessage({ type: "bookcapture:add", tabId: tab.id }).catch((e) => ({ saved: false, reason: e.message }));
@@ -617,16 +807,7 @@
       $("imTitle").textContent = info.title || $("imTitle").textContent;
       const listUrl = info.listUrl || pageUrl;
       let hasRule = !!RawSources.tocFor(listUrl);
-      // No rule for this site's list: it is found from the page itself (no Gemini: book-detect.js guessPicks) when the list is on this page, and saved as the site's rule
-      if (!hasRule && listUrl.split("#")[0] === pageUrl) {
-        chapters("run", "Finding the chapter list", 0.15);
-        const started = await ext.runtime.sendMessage({ type: "startDetect", tabId: tab.id, local: true, book: true }).catch((e) => ({ error: e.message }));
-        const ruleSaved = async () => Object.values((await ext.storage.local.get(UserRules.KEY))[UserRules.KEY] || {}).some((e) => e && e.enabled !== false && e.spec && UserRules.cleanHost(e.spec.host) === hostname && e.spec.toc && (e.spec.toc.list || e.spec.toc.json || e.spec.toc.gallery));
-        for (let i = 0; started && !started.error && !hasRule && i < 60; i++) {
-          await new Promise((ok) => setTimeout(ok, 750));
-          hasRule = await ruleSaved();
-        }
-      }
+      if (!hasRule && listUrl.split("#")[0] === pageUrl) hasRule = await findList(chapters);
       if (!hasRule) { chapters("no", "No chapter list found: Detect with AI"); }
       else {
         chapters("run", "Reading the list", 0.3);
@@ -636,7 +817,7 @@
       $("imHead").textContent = "Imported";
       $("imInLib").hidden = false;
       $("imOpen").hidden = false;
-      $("imOpen").onclick = () => openInLibrary(info.title);
+      $("imOpen").onclick = () => openNovel(info.title, listUrl);
     } catch (e) {
       (e.at || details)("no", e.message);
     }
@@ -752,12 +933,12 @@
       $("trHead").textContent = "No way to pay";
       $("trHead").classList.add("warn");
       const signIn = mk("button", { className: "btn-primary", textContent: "Sign in" });
-      signIn.onclick = () => { ext.tabs.create({ url: siteBase + "#/settings/translation" }); window.close(); };
-      const add = mk("a", { href: "#" }, mk("div", { className: "k" }, "Add a key", mk("small", { textContent: "Settings › Translation › Paid by" })), mk("span", { textContent: "↗" }));
+      signIn.onclick = () => { ext.tabs.create({ url: siteBase + "#/settings/connect" }); window.close(); };
+      const add = mk("a", { href: "#" }, mk("div", { className: "k" }, "Add a key", mk("small", { textContent: "Settings › Connect › Keys" })), mk("span", { textContent: "↗" }));
       add.className = "row";
       add.style.textDecoration = "none";
       add.style.color = "inherit";
-      add.onclick = (e) => { e.preventDefault(); ext.tabs.create({ url: siteBase + "#/settings/translation" }); window.close(); };
+      add.onclick = (e) => { e.preventDefault(); ext.tabs.create({ url: siteBase + "#/settings/connect" }); window.close(); };
       tr.replaceChildren(mk("div", { className: "box" }, mk("div", { className: "row" }, mk("div", { className: "k" }, "Tickets", mk("small", { textContent: signedSay })), signIn), add));
     };
     // The errors of the translation: what failed, which model, who paid, what it said (pay.js logText), to read and to copy

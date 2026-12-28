@@ -127,10 +127,11 @@ function handleMessage(message, sender) {
   if (message.type === "translateTitles") return translateByMode(message.texts, "titles").then((texts) => ({ texts }));
   if (message.type === "chapterindex:save") return GlossaryServer.saveChapterIndex(message.record);
   if (message.type === "novel:save") return GlossaryServer.saveNovel(message.info);
-  if (message.type === "startDetect") return browser.tabs.executeScript(message.tabId, { code: "window.__P2PREAD_DETECT_LOCAL = " + (message.local ? "true" : "false") + "; window.__P2PREAD_DETECT_BOOK = " + (message.book ? "true" : "false") + ";" }).then(() => browser.tabs.executeScript(message.tabId, { file: "user-rules.js" })).then(() => browser.tabs.executeScript(message.tabId, { file: "book-detect.js" })).then(() => ({ ok: true }), (e) => ({ error: e.message }));
+  if (message.type === "startDetect") return startDetect(message.tabId, message).then(() => ({ ok: true }), (e) => ({ error: e.message }));
   if (message.type === "book:detect") return geminiDetectBook(message.candidates, message.page);
   if (message.type === "site:pass") return BookVisit.bringPass(message.url);
   if (message.type === "site:fetch") return BookVisit.fetchIn(message.url);
+  if (message.type === "site:shown" && (ownPage(sender) || (sender && sender.tab))) return BookVisit.shown(message.url, message.want, message.press); // (a page as its tab shows it)
   if (message.type === "book:visit") return BookVisit.visit(message.url).then((r) => r, (e) => ({ error: e.message }));
   if (message.type === "cover:enabled") return GlossaryServer.copyCoversOn().then((on) => ({ on }));
   if (message.type === "cover:copy") return GlossaryServer.copyCover(message.id, message.url, null, { force: !!message.force });
@@ -152,6 +153,24 @@ function handleMessage(message, sender) {
   if (message.type === "listModels") {
     return listGeminiModels().then((models) => ({ models }));
   }
+  if (message.type === "calibrate:start" && ownPage(sender)) return startCalibrate(Number(message.tabId), message.mode).then(() => ({ ok: true }), (e) => ({ error: e.message }));
+  // Calibrate's Save: what the extension itself reads with the rule, before it is kept (p2p-host.js tryRule, in this page)
+  if (message.type === "rule:try" && !message.target && sender.tab) return self.__tryRule(message).then((result) => ({ result }), (e) => ({ error: e.message }));
+  // Calibrate, in its own page: what finds a list or a text the page's script fetches (book-detect.js, its finders only)
+  if (message.type === "calibrate:rows" && sender.tab) return BookVisit.rowsIn(sender.tab.id, message.selector, message.rule).then((rows) => ({ rows }), (e) => ({ error: e.message }));
+  if (message.type === "calibrate:parts" && sender.tab)
+    return browser.tabs.executeScript(sender.tab.id, { code: "window.__P2PREAD_DETECT_PARTS = true;" })
+      .then(() => browser.tabs.executeScript(sender.tab.id, { file: "book-detect.js" }))
+      .then(() => ({ ok: true }), (e) => ({ error: e.message }));
+  // Import › From a link on the library site: the link's page, in a tab already showing it or a new one, for Calibrate or Detect with AI (import-open.js)
+  if (message.type === "import:open" && ImportOpen.fromSite(sender)) {
+    const detect = message.what === "detect";
+    return ImportOpen.tabFor(message.url, sender.tab)
+      .then(async (tab) => (detect ? startDetect(tab.id, await ImportOpen.detectOptions(tab.url || message.url)) : startCalibrate(tab.id, "book")))
+      .then(() => ({ ok: true }), (e) => ({ error: e.message, declined: !!e.declined }));
+  }
+  // the calibration of a novel's share link: handed to the site for one, or one from a link looked at and kept (import-open.js)
+  if (message.type === "import:rule" && ImportOpen.fromSite(sender)) return ImportOpen.rule(message).then((result) => ({ result }), (e) => ({ error: e.message }));
   if (message.type === "startPicker") {
     return browser.storage.local
       .set({ __pickerField: message.field || "title" })
@@ -159,6 +178,30 @@ function handleMessage(message, sender) {
       .then(() => ({ ok: true }));
   }
 }
+
+// Calibrate goes on across a site's pages: the tab it was started in gets it again on each page it loads, until it is saved or cancelled (calibrate.js keeps
+// the steps in storage.local.calibration and does nothing on another site's page)
+const CALIBRATE_FILES = ["raw-sources.js", "user-rules.js", "image-chapter.js", "calibrate-read.js", "calibrate-steps.js", "calibrate-selectors.js", "calibrate-list.js", "calibrate-behind.js",
+  "calibrate-chapter.js", "calibrate-bar.js", "calibrate-pages.js", "calibrate-ads.js", "calibrate-pick.js", "calibrate-save.js", "calibrate.js"];
+const injectCalibrate = (tabId) =>
+  CALIBRATE_FILES.reduce((p, file) => p.then(() => browser.tabs.executeScript(tabId, { file })), Promise.resolve());
+// Calibrate: a new start in that tab ("book" or "chapter"); the tab is noted, so the steps go on on its next pages (above)
+const startCalibrate = (tabId, mode) => browser.storage.local.set({ calibrateTab: tabId })
+  .then(() => browser.tabs.executeScript(tabId, { code: "window.__P2PREAD_CAL_MODE = " + JSON.stringify(mode === "chapter" ? "chapter" : "book") + "; window.__p2preadCalibrate = false;" }))
+  .then(() => injectCalibrate(tabId));
+// Detect with AI (book-detect.js) in that tab: { local (no Gemini: the page is only looked at), book (Import to library's), hasList (the site has a list rule) }
+const startDetect = (tabId, o) => browser.tabs.executeScript(tabId, { code: "window.__P2PREAD_DETECT_LOCAL = " + (o.local ? "true" : "false") + "; window.__P2PREAD_DETECT_BOOK = " + (o.book ? "true" : "false") + "; window.__P2PREAD_DETECT_HAS_LIST = " + (o.hasList ? "true" : "false") + ";" })
+  .then(() => browser.tabs.executeScript(tabId, { file: "user-rules.js" }))
+  .then(() => browser.tabs.executeScript(tabId, { file: "book-detect.js" }));
+// (as soon as the page can be read, not when the last of its pictures and ads is there: chrome/background.js says why)
+browser.tabs.onUpdated.addListener((tabId, info) => {
+  if (!info.status && !info.url && !info.title) return;
+  browser.storage.local.get(["calibrateTab", "calibration"]).then(async ({ calibrateTab, calibration }) => {
+    if (calibrateTab !== tabId || !calibration) return;
+    const [on] = await browser.tabs.executeScript(tabId, { code: "!!window.__p2preadCalibrate" });
+    if (!on) await injectCalibrate(tabId);
+  }).catch(() => {});
+});
 
 // This build asks for no novel site at install (site-access.js): what runs on a novel site's pages (the book recorder, the site's scripts, 69shuba's chapter index:
 // SITE_SCRIPTS, made by build.js) is added here once the browser has let the extension read the site (the popup asks). A site of the person's own, with a book part in
@@ -194,7 +237,7 @@ async function showAccessBadge() {
 }
 showAccessBadge();
 browser.permissions.onAdded.addListener(showAccessBadge);
-browser.tabs.onActivated.addListener(() => AccessOffer.offer()); // (a tab of the library site comes to the front while a site waits to be allowed)
+browser.tabs.onActivated.addListener(() => { showAccessBadge(); AccessOffer.offer(); }); // (a tab of the library site comes to the front while a site waits to be allowed)
 browser.permissions.onRemoved.addListener(showAccessBadge);
 browser.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;

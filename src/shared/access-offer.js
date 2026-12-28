@@ -20,6 +20,12 @@
     for (const h of hosts) got[h] = now + MUTE_MS;
     await ext.storage.local.set({ [MUTE_KEY]: got }).catch(() => {});
   }
+  // a site asked for by a click (the library site's Import › From a link): offered again even if it was put off with "Not now"
+  async function unmute(hosts, ext = extOf()) {
+    const got = (await ext.storage.local.get(MUTE_KEY).catch(() => ({})))[MUTE_KEY] || {};
+    for (const h of hosts) delete got[h];
+    await ext.storage.local.set({ [MUTE_KEY]: got }).catch(() => {});
+  }
   // -> how many tabs were told
   async function offer(force, ext = extOf()) {
     if (typeof SiteAccess === "undefined") return 0;
@@ -41,10 +47,15 @@
     if (!message || !sender || sender.id !== ext.runtime.id) return null;
     if (message.type === "access:muted" && Array.isArray(message.hosts)) return mute(message.hosts.filter((h) => /^[a-z0-9.-]{3,100}$/i.test(h)).slice(0, 5), ext).then(() => ({ ok: true }));
     if (message.type === "access:check") return offer(true, ext).then((told) => ({ told }));
+    // (Import › From a link: a link on a site not allowed yet; the card is wanted now, in the site's tab)
+    if (message.type === "access:ask" && typeof message.host === "string" && /^[a-z0-9.-]{3,100}$/i.test(message.host) && typeof SiteAccess !== "undefined") {
+      const host = message.host.toLowerCase().replace(/^www\./, "");
+      return unmute([host], ext).then(() => SiteAccess.note(host, ext, true)).then(() => offer(true, ext)).then((told) => ({ told }));
+    }
     return null;
   }
 
-  const api = { offer, answerMessage, mute };
+  const api = { offer, answerMessage, mute, unmute, muted };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.AccessOffer = api;
 })(typeof self !== "undefined" ? self : globalThis);

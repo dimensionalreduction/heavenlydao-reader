@@ -79,6 +79,8 @@ const GEMINI_PROMPTS = {
     "genre: the group of genre or category labels of this book (kind group: links or badges). " +
     "chapterList: the list of this book's chapter links (kind list): the one whose entries are the chapters, not a menu, not a list of other books, not only the latest few chapters if a longer list is there. " +
     "A list marked partial only holds the latest chapters. " + "pager: the pagination bar of THAT chapter list, the page links that lead to the other pages of the same list (kind pager); not the pages of comments or of a list of other books; null if the whole chapter list is on this one page. " + "listOrder: for that list, asc if its first entries are the first chapters (lowest numbers) or desc if the newest chapter comes first; null if you cannot tell. " +
+    "chapterCount: how many chapters the page says the book has (a total such as Chapters (1,432) or 1432 chapters), as a number; null if it does not say. " +
+    "fullList: when the chapter list on this page holds only some of the chapters (the latest ones, or one range of them), the element with an href that leads to the page listing all of them (Full index, All chapters, Table of contents); null otherwise. " +
     "next: on a chapter's page, the link to the NEXT chapter (kind link). Not a link to the next page of a list, not a first, last or latest chapter link, not the table of contents. " +
     "A link may have a delta, how much the chapter number in its address differs from this page's: the nearest positive delta (usually +1) is the next chapter, the nearest negative one (usually -1) the previous chapter; " +
     "an icon class (arrow, chevron, angle, left, right) or a class like next or prev says the same. " +
@@ -498,8 +500,9 @@ async function translateNow(texts, kind, mode, lang) {
 // texts, src, w, h, href, ... }] where kind is "text" (an element's text), "img" or "meta" (a picture), "group" (a set of short links, like genres), "list" (a
 // container of many links: a chapter list, with its first and last entries), "pager" (the page links of a pagination bar) or "link" (a link that says next or previous). Gemini does not write selectors: it
 // only says which candidate is which (by id), so nothing it answers can be anything but an element that is on the page. `page`: { host, title }.
-// Answers { picks: { title, author, description, cover, genre, chapterList, pager, next, prev, listOrder } } (each a candidate id, or null when the page has none;
-// listOrder "asc", "desc" or null) or { error }.
+// Answers { picks: { title, author, description, cover, genre, chapterList, pager, next, prev, listOrder, chapterCount, fullList } } (each a candidate id, or null
+// when the page has none; listOrder "asc", "desc" or null; chapterCount the number of chapters the page says the book has, or null; fullList a candidate with an
+// address, the page that lists all the chapters when this one lists only some) or { error }.
 const DETECT_FIELDS = ["title", "author", "description", "cover", "genre", "chapterList", "pager", "next", "prev"];
 async function geminiDetectBook(candidates, page) {
   if (!Array.isArray(candidates) || !candidates.length) return { error: "no candidates on the page" };
@@ -515,7 +518,7 @@ async function geminiDetectBook(candidates, page) {
     const prompt = fillPrompt(await geminiPrompt("detect"), { host: (page && page.host) || "unknown", title: (page && page.title) || "" }) + "\n\n" + JSON.stringify(candidates);
     let parsed;
     if (!apiKey) {
-      const said = await ProfileTranslate.ask(prompt + "\n\nAnswer with one JSON object only, no other text: { " + [...DETECT_FIELDS, "listOrder"].map((f) => '"' + f + '": id or null').join(", ") + " }.");
+      const said = await ProfileTranslate.ask(prompt + "\n\nAnswer with one JSON object only, no other text: { " + [...DETECT_FIELDS, "listOrder", "fullList"].map((f) => '"' + f + '": id or null').join(", ") + ', "chapterCount": number or null }.');
       if (said.error) return { error: said.error };
       const json = /\{[\s\S]*\}/.exec(said.text);
       try { parsed = JSON.parse(json ? json[0] : "null"); } catch (e) { parsed = null; }
@@ -527,7 +530,7 @@ async function geminiDetectBook(candidates, page) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseMimeType: "application/json", responseSchema: { type: "object", properties: { ...Object.fromEntries(DETECT_FIELDS.map((f) => [f, nullableId])), listOrder: { type: "string", enum: ["asc", "desc"], nullable: true } }, required: DETECT_FIELDS } }
+          generationConfig: { responseMimeType: "application/json", responseSchema: { type: "object", properties: { ...Object.fromEntries(DETECT_FIELDS.map((f) => [f, nullableId])), listOrder: { type: "string", enum: ["asc", "desc"], nullable: true }, chapterCount: { type: "integer", nullable: true }, fullList: nullableId }, required: DETECT_FIELDS } }
         })
       });
       const data = await res.json().catch(() => ({}));
@@ -540,6 +543,10 @@ async function geminiDetectBook(candidates, page) {
     const picks = {};
     for (const f of DETECT_FIELDS) picks[f] = typeof parsed[f] === "string" && known.has(parsed[f]) ? parsed[f] : null; // (an id that is not on the page is no answer)
     picks.listOrder = parsed.listOrder === "asc" || parsed.listOrder === "desc" ? parsed.listOrder : null;
+    const count = Number(parsed.chapterCount);
+    picks.chapterCount = Number.isInteger(count) && count > 0 && count < 100000 ? count : null;
+    const full = typeof parsed.fullList === "string" && candidates.find((c) => c.id === parsed.fullList);
+    picks.fullList = full && full.href ? full.id : null; // (one that leads somewhere)
     return { picks };
   } catch (e) {
     return { error: (e && e.message) || String(e) };

@@ -22,6 +22,8 @@
 //   drawnOf(answer)                       the picture an images API answer holds (a data: URL), or ""
 //   letters(data, w, h, box, text)        an item's letters in the pixels around it: are they on one flat colour (plain), that colour, theirs, which pixels
 //                                         are letters (mask) and the bubble's inside (area)
+//   leftFrom(marked, said)                the first of the chunks at a request's end whose lines its answer left out (a reading that stopped early), or -1
+//   piecesOf(text, loose)                 a text cut where a line may break: at its spaces, and in Japanese, Chinese, Thai... between words (loose: any two characters)
 //   layout(area, w, h, centre, words, measure, opts)   the English in lines that follow the bubble's shape, at the largest size that fits
 //   Strip.of(sources)                     (a browser) the pictures one under another at one width: width, height, heights, flat(), crop(y0, y1) -> canvas,
 //                                         touches(i, drawn), picture(i, drawn) -> Blob (each drawn piece over the original, through its mask)
@@ -135,6 +137,8 @@
 
   // ---------- reading ----------
   // the novel the comic adapts, the part this chapter tells (opts.reference: its English translation's lines): where the comic says what the novel says, its wording
+  // (the answer's field is called "en" whatever the language is: Korean into Japanese came back in English, 1 run of 3: 2026-12-27)
+  const fieldNote = ({ into }) => (into && into !== "English" ? `\n"en" is only the field's name: what you write in it is ${into}, never English (in "terms" too).` : "");
   const referenceOf = (reference) => reference ? `\nThis comic adapts a novel. Below is the novel's own translation of this part of the story: where a line of the comic says what the novel says, translate it as the novel does (its names, terms and wording); where the comic says something else, translate the comic.\n<<<\n${String(reference).slice(0, 40000)}\n>>>` : "";
 
   // what each kind is: a sound a character makes in a bubble is that bubble's (a sigh "허어..." in a speech bubble was read as "sfx", which only the image model
@@ -217,7 +221,7 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     const people = (cast || []).filter(Boolean).slice(0, 60);
     return promptText((opts.prompts && opts.prompts.readPlain) || READ_TEXT, promptVars(count, opts), [['"p"', F_P], ['"box_2d"', F_BOX], ['"text"', F_TEXT], ['"en"', F_EN_PLAIN]]) +
       (terms.length ? `\nUse these renderings wherever the original appears:\n${terms.map((t) => t.source + " = " + t.en).join("\n")}` : "") +
-      (people.length ? `\nCharacters already met in this chapter (use the same names for them): ${people.join(", ")}` : "") + referenceOf(reference) +
+      (people.length ? `\nCharacters already met in this chapter (use the same names for them): ${people.join(", ")}` : "") + referenceOf(reference) + fieldNote(opts) +
       `\nAnswer with JSON only: {"items": [...], "terms": [...]}`;
   }
 
@@ -468,7 +472,7 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     const people = (cast || []).filter(Boolean).slice(0, 60);
     return promptText((opts.prompts && opts.prompts.read) || MARKED_TEXT, promptVars(count, opts), [['"lines"', F_LINES], ['"text"', F_TEXT], ['"en"', F_EN], ['"not_text"', F_NOT_TEXT]]) +
       (terms.length ? `\nUse these renderings wherever the original appears:\n${terms.map((t) => t.source + " = " + t.en).join("\n")}` : "") +
-      (people.length ? `\nCharacters already met in this chapter (use the same names for them): ${people.join(", ")}` : "") + referenceOf(reference) +
+      (people.length ? `\nCharacters already met in this chapter (use the same names for them): ${people.join(", ")}` : "") + referenceOf(reference) + fieldNote(opts) +
       `\nAnswer with JSON only: {"items": [...], "not_text": [...], "terms": [...]}`;
   }
 
@@ -480,31 +484,67 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     return { model: opts.model || READ_MODEL, messages: [{ role: "user", content }], response_format: { type: "json_object" }, reasoning: { effort: "low" }, usage: { include: true } };
   }
 
+  // The lines an item names that are together: groups no further apart than LINES_APART of the width; the group with the most lines, the first named where they are even.
+  // (Four of a manga chapter's 203 items named a line 10 to 22 widths away, on another page: the item's box covered every page between, and the lettering painted 16 of them
+  // white. The furthest apart that belonged together, over 20 runs: 0.36 of the width; two captions read as one: 0.56. 2026-12-27)
+  const LINES_APART = 0.5;
+  function together(ls, width) {
+    const apart = (a, b) => Math.hypot(Math.max(0, Math.max(a.x0, b.x0) - Math.min(a.x1, b.x1)), Math.max(0, Math.max(a.y0, b.y0) - Math.min(a.y1, b.y1)));
+    let best = [], left = ls.slice();
+    while (left.length) {
+      const group = [left.shift()];
+      for (let i = 0; i < group.length; i++) { const near = left.filter((l) => apart(group[i], l) <= LINES_APART * width); group.push(...near); left = left.filter((l) => !near.includes(l)); }
+      if (group.length > best.length) best = group;
+    }
+    return ls.filter((l) => best.includes(l)); // (in the order they were named)
+  }
+  // A reading that stops early is not a chapter with no text: Gemini answered {"items": []} for 130 numbered lines, finished as usual, and five pages stayed in Japanese with no
+  // error. An answer accounts for a line by putting it in an item or in "not_text"; the good ones left out 23% of a chunk's lines at most, that one all of them (2026-12-27).
+  // marked: each chunk's lines (linesIn); said: the numbers accounted for -> the first of the chunks at the end that all have more than half their lines left out, at least
+  // LEFT_LINES in all (one or two lines on a drawing are not worth asking again), or -1. Only at the end: a chunk left out with the ones after it read is a picture of things that
+  // look like writing (the labels of a shop's shelves: 12 of 14 lines, not listed in "not_text"), and asking again doubled the cost
+  const LEFT_LINES = 4;
+  function leftFrom(marked, said) {
+    let from = -1, gone = 0;
+    for (let i = marked.length - 1; i >= 0; i--) {
+      const left = marked[i].filter((l) => !said.has(l.n)).length;
+      if (!marked[i].length) continue;
+      if (left * 2 <= marked[i].length) break;
+      from = i;
+      gone += left;
+    }
+    return gone >= LEFT_LINES ? from : -1;
+  }
+
   // The answer's items: one with lines is where its lines are (their union; item.lines keeps each); one without is where the reading drew it, kept from the
   // chunk whose core holds its middle. used: the lines given to an item already (across requests), so a line is in one item only.
+  // said: the numbers of the lines the answer accounts for (leftFrom)
   function readMarked(answer, list, ids, width, lines, used = new Set()) {
     const data = parseJson(readText(answer));
     if (!data || typeof data !== "object") throw new Error("the reading came back unreadable");
     const byN = new Map(lines.map((l) => [l.n, l]));
-    const items = [];
+    const numbers = (list) => (Array.isArray(list) ? list : []).map((v) => Number(String(v).replace(/^L/i, "")));
+    const items = [], said = new Set(numbers(data.not_text));
     for (const it of Array.isArray(data.items) ? data.items : []) {
       if (!it || typeof it.text !== "string" || !it.text.trim()) continue;
-      const named = (Array.isArray(it.lines) ? it.lines : []).map((v) => Number(String(v).replace(/^L/i, "")));
+      const named = numbers(it.lines);
       // (a tag beside its line was copied into the text: "전부 16", "올게. 25". Its own lines' numbers at either end of a row of the text, or a row of nothing else, come out)
       const tags = new Set(named.filter(Number.isFinite).map(String));
       const text = tags.size ? it.text.split("\n").map((row) => row.replace(/^\s*(\d+)\s+(?=\S)/, (m, d) => (tags.has(d) ? "" : m)).replace(/(\S)\s+(\d+)\s*$/, (m, a, d) => (tags.has(d) ? a : m)))
         .filter((row) => !tags.has(row.trim())).join("\n").trim() : it.text.trim();
       if (!text) continue;
-      const base = { kind: KINDS.includes(it.kind) ? it.kind : "speech", text, en: String(it.en || "").trim(), speaker: typeof it.speaker === "string" && it.speaker.trim() ? it.speaker.trim() : null, keep: it.keep === true };
+      const kind = KINDS.includes(it.kind) ? it.kind : "speech";
+      // ("keep" is for a watermark, a clock, a number alone: on what somebody says it is a mistake, "…1,200원입니다." kept in Korean with its English beside it: 2026-12-27)
+      const base = { kind, text, en: String(it.en || "").trim(), speaker: typeof it.speaker === "string" && it.speaker.trim() ? it.speaker.trim() : null, keep: it.keep === true && kind !== "speech" && kind !== "thought" };
       const ns = named.filter((n) => byN.has(n) && !used.has(n));
       if (ns.length) {
-        const ls = ns.map((n) => byN.get(n));
-        ns.forEach((n) => used.add(n));
+        const ls = together(ns.map((n) => byN.get(n)), width); // (a line far from the others is left for the item it belongs to)
+        ls.forEach((l) => { used.add(l.n); said.add(l.n); });
         items.push({ x0: Math.min(...ls.map((l) => l.x0)), y0: Math.min(...ls.map((l) => l.y0)), x1: Math.max(...ls.map((l) => l.x1)), y1: Math.max(...ls.map((l) => l.y1)),
           ...base, lines: ls.map(({ x0, y0, x1, y1, n }) => ({ x0, y0, x1, y1, n })), located: true });
         continue;
       }
-      if (Array.isArray(it.lines) && it.lines.length) continue; // (only lines given to another item already: a repeat)
+      if (Array.isArray(it.lines) && it.lines.length) { for (const n of named) if (used.has(n)) said.add(n); continue; } // (only lines given to another item already: a repeat)
       const k = ids[Math.round(Number(it.p)) - 1], c = list[k];
       const box = Array.isArray(it.box_2d) ? it.box_2d.flat(2).map(Number) : [];
       if (!c || box.length !== 4 || box.some((v) => !Number.isFinite(v))) continue;
@@ -516,7 +556,7 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     }
     const terms = (Array.isArray(data.terms) ? data.terms : []).filter((t) => t && typeof t.source === "string" && t.source.trim() && typeof t.en === "string" && t.en.trim())
       .map((t) => ({ source: t.source.trim(), en: t.en.trim(), kind: String(t.kind || "") }));
-    return { items, terms };
+    return { items, terms, said };
   }
 
   // ---------- drawing ----------
@@ -881,8 +921,48 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     return { size: Math.min(48, ((vertical ? bw / columns : bh / Math.max(1, lines)) * 0.95)), vertical };
   }
 
+  // A text cut where a line may break. A language with spaces: at them. One written with none (Japanese, Chinese; Thai, Lao, Khmer, Burmese): between its words, as the browser finds
+  // them (Intl.Segmenter), or, loose, between any two Japanese or Chinese characters; never before a mark that closes or a small kana, never after one that opens. (Broken at
+  // spaces only, a sentence with none was one line, tiny or out of its bubble: 2026-12-27.)
+  // -> [a word with a space before it: a string; one that follows the last with none: { t }]
+  const CJK = /[\u3005-\u3007\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/, UNSPACED = /[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3005-\u3007\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+  const NOT_FIRST = /^[\s、。，．・：；？！…‥—―ー〜～）」』】〕］｝〉》〟’”,.!?:;)\]}%％ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ々ゝゞヽヾ]/, NOT_LAST = /[「『（【〔［｛〈《〝‘“(\[{]$/;
+  const segmenter = typeof Intl !== "undefined" && Intl.Segmenter ? new Intl.Segmenter("ja", { granularity: "word" }) : null;
+  const textOf = (w) => (typeof w === "string" ? w : w.t), gapOf = (w) => (typeof w === "string" ? " " : "");
+  function piecesOf(text, loose) {
+    const wide = (c) => UNSPACED.test(c || "") || /[\u3000-\u303f\uff00-\uffef…—]/.test(c || "");
+    const out = [];
+    // (a line break the translation has between two such characters is no space)
+    for (const word of String(text).replace(/\s*\n\s*/g, (m, at, all) => (wide(all[at - 1]) && wide(all[at + m.length]) ? "" : " ")).split(/\s+/).filter(Boolean)) {
+      if (!UNSPACED.test(word)) { out.push(word); continue; }
+      const parts = segmenter && !(loose && CJK.test(word)) ? [...segmenter.segment(word)].map((x) => x.segment) : word.match(/[A-Za-z0-9０-９'’.,\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff]+|[^]/gu);
+      const cut = [];
+      // (words whole: a name in katakana the browser does not know comes in pieces, コモ|ナ; and a particle or a verb's ending stays with the word before it, 6 characters at most)
+      const joined = (a, p) => !loose && ((/[ァ-ヺー]$/.test(a) && /^[ァ-ヺー]/.test(p)) || (/^[ぁ-ゖ]{1,2}$/.test(p) && /[ぁ-ヺー\u3400-\u9fff]$/.test(a) && a.length + p.length <= 6));
+      for (const p of parts) { const a = cut[cut.length - 1]; if (cut.length && (NOT_FIRST.test(p) || NOT_LAST.test(a) || joined(a, p))) cut[cut.length - 1] += p; else cut.push(p); }
+      cut.forEach((t, i) => out.push(i ? { t } : t));
+    }
+    return out;
+  }
+  // A Japanese or Chinese character fills its square and a Latin letter about two thirds of its: in place of Latin letters they are set a little smaller, to look as big and take no more room
+  const sizeFor = (it, text) => (CJK.test(text) && !CJK.test(it.text) && !/[\uac00-\ud7af]/.test(it.text) ? 0.85 : 1);
+  // The rows of the picture an item lies in, nearly whole ([top, bottom]), or null for one across the site's cut. What is lettered in its place stays on that picture where it can: a
+  // bubble open at a page's top edge is one white with the margin over it and the page before, and its first line was lettered there (2026-12-27)
+  function pageRows(strip, it) {
+    if (!strip.tops) return null; // (rows with no pages known)
+    const i = strip.tops.findIndex((t, k) => Math.min(it.y1, t + strip.heights[k]) - Math.max(it.y0, t) >= 0.85 * (it.y1 - it.y0));
+    return i < 0 ? null : [strip.tops[i], strip.tops[i] + strip.heights[i]];
+  }
+  // A text fitted (fit(words) -> { size, ... } or null) with its words whole; in Japanese and Chinese, broken anywhere where whole words would make it much smaller (a narrow bubble)
+  function fitPieces(text, fit) {
+    const whole = fit(piecesOf(text));
+    if (!CJK.test(text)) return whole;
+    const any = fit(piecesOf(text, true));
+    return whole && (!any || whole.size >= 0.85 * any.size) ? whole : any;
+  }
+
   // Where the English goes: lines centred on `centre`, each as wide as the area is at its height (less a margin), the largest size from opts.maxSize down to
-  // opts.minSize that holds every word (in exactly opts.lines lines when given: a screen's row stays one row). measure(text, size) -> its width. -> { size, lines: [{ text, x, y (baseline) }] }, or null when nothing fits.
+  // opts.minSize that holds every word (words: piecesOf's; in exactly opts.lines lines when given: a screen's row stays one row). measure(text, size) -> its width. -> { size, lines: [{ text, x, y (baseline) }] }, or null when nothing fits.
   function layout(area, w, h, centre, words, measure, opts = {}) {
     const maxSize = Math.max(opts.minSize || 9, Math.round(opts.maxSize || 40)), minSize = opts.minSize || 9, lead = 1.18;
     const cx = Math.max(0, Math.min(w - 1, Math.round(centre.x))), cy = centre.y;
@@ -904,7 +984,7 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
           const room = Math.min(span(top + k * lh + lh * 0.12), span(top + k * lh + lh * 0.5), span(top + k * lh + lh * 0.88)) - 2 * pad;
           let line = "";
           while (i < words.length) {
-            const t = line ? line + " " + words[i] : words[i];
+            const t = line ? line + gapOf(words[i]) + textOf(words[i]) : textOf(words[i]);
             if (measure(t, size) <= room) { line = t; i++; } else break;
           }
           if (!line) break;
@@ -1253,7 +1333,7 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     // ----- reading, READ_BATCH chunks a request (the first READ_FIRST, so the first pictures come sooner), one at a time: the speakers and terms found so far go with the next one.
     // A request that fails (an answer that was not JSON or came back empty, a provider failing on a picture) is tried again in two halves, down `retries` times as a drawing is,
     // and a part that cannot be cut again once more after a pause; only what is still not read is left (in `skipped`, "read: ..."; unreadOf names its pictures). Past two
-    // failed requests for each first one and READ_FAILS more, nothing is tried again. (Until 2026-11-07 a failed request was asked once more at once and then its 10
+    // failed requests for each first one and READ_FAILS more, nothing is tried again. An answer that left out most of a part's lines counts as failed from there on (leftFrom). (Until 2026-11-07 a failed request was asked once more at once and then its 10
     // chunks, about 6 of a webtoon's pictures, were left with no text.)
     const terms = [], cast = new Set(opts.cast || []);
     const glossary = (opts.glossary || []).slice();
@@ -1266,6 +1346,8 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
       parts.push(part);
       drawPart(got).then(() => { part.done = true; counts.drawing.done += ids.length; wake(); return giveReady(); }).catch(fail);
     };
+    // the chunk (of ids) an item of an answer is in: its first line's, or where it was drawn
+    const chunkOf = (it, ids) => (it.lines ? found.lines[it.lines[0].n - 1].k : ids.find((k) => { const [top, bottom] = coreOf(list, k), mid = (it.y0 + it.y1) / 2; return mid >= top && mid < bottom; }));
     const reading = async () => {
       while (queue.length) {
         stop();
@@ -1276,10 +1358,11 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
         const pictures = [];
         for (const k of ids) pictures.push(await dataUrl(full ? marked(k) : strip.crop(list[k].y0, list[k].y1), "image/jpeg"));
         const say = { from: opts.from, into: opts.into, glossary, cast: [...cast], model: opts.readModel, reference: opts.reference, prompts: opts.prompts };
+        const shown = full ? ids.map((k) => linesIn(list, k, found.lines, W)) : [];
         let got;
         try {
           got = full
-            ? readMarked(counted(await ask("read", markedReadBody(pictures, ids.map((k) => linesIn(list, k, found.lines, W)), say))), list, ids, W, found.lines, used)
+            ? readMarked(counted(await ask("read", markedReadBody(pictures, shown, say))), list, ids, W, found.lines, used)
             : readItems(counted(await ask("read", readBody(pictures, say))), list, ids, W);
         } catch (e) {
           stop();
@@ -1293,11 +1376,25 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
           else { skipped.push({ y0, y1, why: "read: " + String((e && e.message) || e) }); counts.reading.done += ids.length; partDone(ids, []); tell(); }
           continue;
         }
+        // an answer that stopped early: what it read down to there is kept, and the rest asked again, in halves where that is all of it
+        const from = full ? leftFrom(shown, got.said) : -1;
+        if (from >= 0) {
+          const rest = ids.slice(from), y0 = coreOf(list, rest[0])[0], y1 = coreOf(list, rest[rest.length - 1])[1];
+          const of = shown.slice(from).flat(), why = "the reading left out " + of.filter((l) => !got.said.has(l.n)).length + " of " + of.length + " lines";
+          const more = ++readFails < readBudget && (ids.length > 1 ? part.depth < retries : !part.again);
+          problem("read", y0, y1, new Error(why), more ? "asked again" : "left as they were");
+          if (more) {
+            const depth = part.depth + 1, h = Math.ceil(rest.length / 2);
+            queue.unshift(...(from || rest.length === 1 ? [{ ids: rest, depth, again: !from }] : [{ ids: rest.slice(0, h), depth }, { ids: rest.slice(h), depth }]));
+            got.items = got.items.filter((it) => { const keep = chunkOf(it, ids) < rest[0]; if (!keep) for (const l of it.lines || []) used.delete(l.n); return keep; });
+            ids.length = from; // (done with: the chunks before)
+          } else shown.forEach((ls, i) => { if (ls.filter((l) => !got.said.has(l.n)).length * 2 > ls.length) { const [a, b] = coreOf(list, ids[i]); skipped.push({ y0: a, y1: b, why: "read: " + why }); } });
+        }
         counts.reading.done += ids.length;
         items.push(...got.items);
         for (const t of got.terms) if (!terms.some((x) => x.source === t.source)) { terms.push(t); glossary.push(t); }
         for (const it of got.items) if (it.speaker) cast.add(it.speaker);
-        partDone(ids, got.items);
+        if (ids.length) partDone(ids, got.items);
         tell();
       }
     };
@@ -1409,16 +1506,16 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
   // laid over the bubble): the English put over the item's box on a patch of the colour round it. Not as clean as a part drawn again, but nothing is left in the original language.
   // -> a piece as letterHere's, or null (it does not fit)
   // Break words into lines no wider than maxW, the lines as even as they can be (the least slack squared over every line but the last): a block that fills its box as the old
-  // text did, not one line as long as it can be and the next a word. widths: each word's width; space: a space's. -> [[word index, ...], ...] or null (a word wider than maxW)
+  // text did, not one line as long as it can be and the next a word. widths: each word's width; space: a space's (or each word's own space before it). -> [[word index, ...], ...] or null (a word wider than maxW)
   function balancedLines(widths, space, maxW) {
     const n = widths.length;
     if (!n || widths.some((w) => w > maxW)) return null;
-    const best = new Array(n + 1).fill(Infinity), next = new Array(n + 1).fill(n);
+    const best = new Array(n + 1).fill(Infinity), next = new Array(n + 1).fill(n), gap = (j) => (Array.isArray(space) ? space[j] : space);
     best[n] = 0;
     for (let i = n - 1; i >= 0; i--) {
-      let width = -space;
+      let width = -gap(i);
       for (let j = i; j < n; j++) {
-        width += space + widths[j];
+        width += gap(j) + widths[j];
         if (width > maxW) break;
         const cost = (j === n - 1 ? 0 : (maxW - width) ** 2) + best[j + 1];
         if (cost < best[i]) { best[i] = cost; next[i] = j + 1; }
@@ -1434,9 +1531,9 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
   // -> { size, lead, lines: [text] } or null when not even minSize fits
   function fitBoxText(words, w, h, measure, minSize, maxSize, lead = 1.16) {
     for (let size = Math.round(maxSize); size >= minSize; size--) {
-      const widths = words.map((t) => measure(t, size)), space = measure(" ", size);
-      const lines = balancedLines(widths, space, w);
-      if (lines && lines.length * size * lead <= h) return { size, lead, lines: lines.map((ix) => ix.map((i) => words[i]).join(" ")) };
+      const widths = words.map((t) => measure(textOf(t), size)), space = measure(" ", size);
+      const lines = balancedLines(widths, words.map((t) => (gapOf(t) ? space : 0)), w);
+      if (lines && lines.length * size * lead <= h) return { size, lead, lines: lines.map((ix) => ix.map((i, k) => (k ? gapOf(words[i]) : "") + textOf(words[i])).join("")) };
     }
     return null;
   }
@@ -1535,23 +1632,26 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     const measure = (t, size) => { pen.font = weight + " " + size + "px " + family; return pen.measureText(t).width; };
     // The English fills the area the old text did (its box, a little over): the largest size whose balanced lines fit it. A box too narrow for a readable size (a column of vertical text)
     // is grown, the least that gives the size the old letters had (nothing is covered, so it may stick out); the strip's width at most.
-    const b = found.bbox, cx = r.x0 + (b.x0 + b.x1) / 2, cy = r.y0 + (b.y0 + b.y1) / 2, bw = b.x1 - b.x0, bh = b.y1 - b.y0;
-    const words = (caps ? it.en.toUpperCase() : it.en).replace(/\n+/g, " ").split(/\s+/).filter(Boolean);
-    const want = Math.min(32, Math.max(14, sized.size * 0.9));
+    const b = found.bbox, cx = r.x0 + (b.x0 + b.x1) / 2, bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+    let cy = r.y0 + (b.y0 + b.y1) / 2;
+    const text = caps ? it.en.toUpperCase() : it.en;
+    const want = Math.min(32, Math.max(14, sized.size * 0.9 * sizeFor(it, text)));
     const tries = [];
     for (const wm of sized.vertical ? [1.06, 1.4, 1.8, 2.3, 3] : [1.06, 1.3, 1.6]) for (const hm of [1.06, 1.25, 1.5]) tries.push({ wm, hm, grow: wm * hm });
     tries.sort((p, q) => p.grow - q.grow);
     let best = null;
     for (const tr of tries) {
       const rw = Math.round(Math.min(strip.width, Math.max(60, bw * tr.wm))), rh = Math.round(Math.max(40, bh * tr.hm));
-      const f = fitBoxText(words, rw, rh, measure, 10, 44);
+      const f = fitPieces(text, (words) => fitBoxText(words, rw, rh, measure, 10, 44));
       if (f && (!best || f.size > best.f.size)) best = { f, rw, rh };
       if (f && f.size >= want) { best = { f, rw, rh }; break; } // (the smallest growth that gives the size wanted)
     }
     if (!best) return null;
+    const page = pageRows(strip, it);
+    if (page && best.rh <= page[1] - page[0]) cy = Math.max(page[0] + best.rh / 2 + 2, Math.min(page[1] - best.rh / 2 - 2, cy)); // (on its own page)
     // how far it may move to keep off the others: the old text's own box, and more of its own width than height (big ones have room to give)
     const reach = { x0: cx - bw * 0.9 - 10, x1: cx + bw * 0.9 + 10, y0: cy - bh * 0.5 - 10, y1: cy + bh * 0.5 + 10 };
-    return { it, r, w, h, before, found, face: { weight, family, caps }, words, fit: best.f, rect: { cx, cy, w: best.rw, h: best.rh }, reach, refit: false, canvas: cv };
+    return { it, r, w, h, before, found, face: { weight, family, caps }, text, fit: best.f, rect: { cx, cy, w: best.rw, h: best.rh }, reach, refit: false, canvas: cv };
   }
 
   async function renderOver(plan, pen) {
@@ -1559,7 +1659,7 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     let fit = plan.fit;
     if (plan.refit) { // (its area was moved or cut back to keep off another: the English is fitted again to what is left)
       const measure = (t, size) => { pen.font = weight + " " + size + "px " + family; return pen.measureText(t).width; };
-      fit = fitBoxText(plan.words, Math.round(rect.w), Math.round(rect.h), measure, 10, 44);
+      fit = fitPieces(plan.text, (words) => fitBoxText(words, Math.round(rect.w), Math.round(rect.h), measure, 10, 44));
       if (!fit) return null;
     }
     const mgn = Math.ceil(Math.max(2.5, fit.size * 0.2)); // (room for the outline round the letters)
@@ -1663,8 +1763,8 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     const measure = (t, size) => { pen.font = weight + " " + size + "px " + family; return pen.measureText(t).width; };
     const lines = Math.max(1, it.text.split("\n").length);
     const area = new Uint8Array(w * h).fill(1);
-    const fit = layout(area, w, h, { x: w / 2, y: h / 2 }, (caps ? it.en.toUpperCase() : it.en).replace(/\n+/g, " ").split(/\s+/).filter(Boolean), measure,
-      { maxSize: Math.min(48, ((it.y1 - it.y0) / lines) * 0.95), minSize: 8, maxWidth: w });
+    const fit = fitPieces(caps ? it.en.toUpperCase() : it.en, (words) => layout(area, w, h, { x: w / 2, y: h / 2 }, words, measure,
+      { maxSize: Math.min(48, ((it.y1 - it.y0) / lines) * 0.95), minSize: 8, maxWidth: w }));
     if (!fit) return null;
     x.font = weight + " " + fit.size + "px " + family;
     x.textAlign = "center";
@@ -1689,8 +1789,17 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     const measure = (t, size) => { pen.font = weight + " " + size + "px " + family; return pen.measureText(t).width; };
     const b = found.bbox, lines = Math.max(1, it.text.split("\n").length);
     const was = letterSize(found, lines).size; // (about the old letters' size: by a line's height, or by a column's width for text set down the page)
-    const fit = layout(found.area, w, h, { x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2 }, (caps ? it.en.toUpperCase() : it.en).replace(/\n+/g, " ").split(/\s+/).filter(Boolean), measure,
-      { maxSize: was, minSize: 9, maxWidth: found.open ? Math.max(b.x1 - b.x0, (it.x1 - it.x0)) * 1.15 : Infinity, lines: it.kind === "screen" ? lines : 0 }); // (a screen's rows as many as they were)
+    const text = caps ? it.en.toUpperCase() : it.en, page = pageRows(strip, it);
+    const fitIn = (area, down = 0) => fitPieces(text, (words) => layout(area, w, h, { x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2 + down }, words, measure,
+      { maxSize: was * sizeFor(it, text), minSize: 9, maxWidth: found.open ? Math.max(b.x1 - b.x0, (it.x1 - it.x0)) * 1.15 : Infinity, lines: it.kind === "screen" ? lines : 0 })); // (a screen's rows as many as they were)
+    let fit = fitIn(found.area);
+    // (where it would leave the page the old text was on: kept to that page, a little further in where that lets it be larger)
+    const over = (f) => (f.lines[0].y - f.size + r.y0 < page[0] ? 1 : f.lines[f.lines.length - 1].y + f.size * 0.3 + r.y0 > page[1] ? -1 : 0), off = fit && page ? over(fit) : 0;
+    if (off) {
+      const on = found.area.map((v, p) => { const y = r.y0 + Math.floor(p / w); return v && y >= page[0] + 2 && y < page[1] - 2 ? 1 : 0; });
+      const kept = [0, 0.6, 1.2].map((k) => fitIn(on, off * k * was)).filter((f) => f && f.size >= was * 0.55).sort((p, q) => q.size - p.size)[0];
+      if (kept) fit = kept;
+    }
     if (!fit || fit.size < was * 0.55) return null; // (far smaller than the old letters: the area is not what it seems)
     // erase: the paper's colour over the letters
     const after = new ImageData(new Uint8ClampedArray(before.data), w, h), d = after.data;
@@ -1784,7 +1893,7 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     });
   }
 
-  const api = { PROMPT_PRESETS, promptsFrom, READ_MODEL, DRAW_MODEL, DRAW_QUALITY, READ_BATCH, MIN_DRAW, MAX_RETRIES, splitsAgain, flatRows, gutters, chunks, coreOf, readPrompt, readBody, readItems, tilesOf, detectScale, detectSideOf, detectInput, linesOfTile, mergeLines, findPrompt, findBody, boxesOf, linesIn, blocksOf, lineOrder, claimLines, tagSpots, unclipOf, markedReadBody, readMarked, DETECT_SIZE, sections, partOf, halvesOf, drawBody, drawnOf, letters, letterSize, layout, fillMasked, balancedLines, fitBoxText, separateBoxes, changedPixels, roomsOf, letterFallback, letterPatch, Strip, translate, linesOf, pageAt, unreadOf, noPictureWhy, fitDraw, pngRatio, methodsOf };
+  const api = { PROMPT_PRESETS, promptsFrom, READ_MODEL, DRAW_MODEL, DRAW_QUALITY, READ_BATCH, MIN_DRAW, MAX_RETRIES, splitsAgain, flatRows, gutters, chunks, coreOf, readPrompt, readBody, readItems, tilesOf, detectScale, detectSideOf, detectInput, linesOfTile, mergeLines, findPrompt, findBody, boxesOf, linesIn, blocksOf, lineOrder, claimLines, tagSpots, unclipOf, markedReadBody, readMarked, DETECT_SIZE, sections, partOf, halvesOf, drawBody, drawnOf, letters, letterSize, layout, piecesOf, fitPieces, sizeFor, pageRows, leftFrom, fillMasked, balancedLines, fitBoxText, separateBoxes, changedPixels, roomsOf, letterFallback, letterPatch, Strip, translate, linesOf, pageAt, unreadOf, noPictureWhy, fitDraw, pngRatio, methodsOf };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.ComicTranslate = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

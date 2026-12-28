@@ -29,8 +29,8 @@ const ctx = {
   DOMParser: function () {
     this.parseFromString = (text) => ({
       // a stand-in for the real parser: the text of the page with its tags turned into line breaks
-      querySelector: (sel) => ((sel === "div.txtnav" && /txtnav/.test(text)) || (sel === "div.txt_tcontent" && /txt_tcontent/.test(text)) ? { querySelectorAll: () => [], textContent: text.replace(/<[^>]+>/g, String.fromCharCode(10)) } : null),
-      querySelectorAll: (sel) => (sel === 'meta[property^="og:"]' ? [...text.matchAll(/<meta property="([^"]*)" content="([^"]*)">/g)].map((m) => ({ getAttribute: (n) => (n === "property" ? m[1] : m[2]) })) : sel === "#pg option" ? [...text.matchAll(/<option data-url="([^"]*)"/g)].map((m) => ({ getAttribute: () => m[1], textContent: "" })) : sel === "a" || sel === "ul#newlist li a" || sel === "ul.chapters a" || sel === "ul.paged a" ? [...text.matchAll(/<a href="([^"]*)">([^<]*)<\/a>/g)].map((m) => ({ textContent: m[2], getAttribute: () => m[1] })) : [])
+      querySelector: (sel) => ((sel === "div.txtnav" && /txtnav/.test(text)) || (sel === "div.txt_tcontent" && /txt_tcontent/.test(text)) ? { querySelectorAll: () => [], textContent: text.replace(/<[^>]+>/g, String.fromCharCode(10)) } : sel === ".toc a" && /class="toc"/.test(text) ? { getAttribute: () => /<a href="([^"]*)"/.exec(text)[1] } : null),
+      querySelectorAll: (sel) => (sel === 'meta[property^="og:"]' ? [...text.matchAll(/<meta property="([^"]*)" content="([^"]*)">/g)].map((m) => ({ getAttribute: (n) => (n === "property" ? m[1] : m[2]) })) : sel === "#pg option" ? [...text.matchAll(/<option data-url="([^"]*)"/g)].map((m) => ({ getAttribute: () => m[1], textContent: "" })) : sel === "a" || sel === "ul#newlist li a" || sel === "ul.chapters a" || sel === "ul.paged a" || sel === "ul.toc a" ? [...text.matchAll(/<a href="([^"]*)">([^<]*)<\/a>/g)].map((m) => ({ textContent: m[2], getAttribute: () => m[1] })) : [])
     });
   },
   fetch: async (url, opts) => {
@@ -42,6 +42,8 @@ const ctx = {
       if (!(opts && opts.method === "POST")) return { ok: false, status: 405, url: String(url), headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(0) };
       return { ok: true, status: 200, url: String(url), headers: { get: () => "text/html" }, arrayBuffer: async () => new TextEncoder().encode('<ul class="chapters"><a href="/manga/moon/chapter-2/">Chapter 2</a><a href="/manga/moon/chapter-1/">Chapter 1</a><a href="/manga/moon/chapter-0/">Prologue</a></ul>').buffer };
     }
+    // a book's page whose list is in a box called "toc" (as a chapter's link to its contents is on other sites): its first link is chapter 1
+    if (/^https:\/\/tocbox\.example\/book\/1$/.test(url)) return { ok: true, status: 200, url: String(url), headers: { get: () => "text/html" }, arrayBuffer: async () => new TextEncoder().encode('<h1>Moon</h1><ul class="toc"><a href="/r/a7">Chapter 1</a><a href="/r/k2">Chapter 2</a><a href="/r/p9">Chapter 3</a></ul>') };
     // a site of the Madara theme: its list is the answer to a POST to <book>/ajax/chapters/ (a GET there is refused, as the theme's are)
     if (/^https:\/\/madara\.example\/manga\/moon-river\/ajax\/chapters\/$/.test(url)) {
       if (!(opts && opts.method === "POST")) return { ok: false, status: 405, url: String(url), headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(0) };
@@ -628,6 +630,14 @@ const SOURCE = "https://www.69shuba.com/txt/77582/38804612";
   const elsewhereList = sent.find((m) => m.type === "list:apply");
   assert.deepStrictEqual(Array.from(elsewhereList.found.chapters, (c) => c[2]), ["https://madtheme.example/manga/moon/chapter-0/", "https://madtheme.example/manga/moon/chapter-1/", "https://madtheme.example/manga/moon/chapter-2/"], "its chapters, the first first");
   assert.strictEqual(elsewhereList.found.tocUrl, "https://madtheme.example/manga/moon/", "tied to the book's page");
+
+  // ---- a book's page with its list in <ul class="toc">: the first chapter is not taken for the link to the contents ----
+  vm.runInContext('RawSources.register("tocbox.example", { selector: "div.c", toc: { list: "ul.toc a" } })', ctx);
+  sent.length = 0;
+  calls = [];
+  await onRawRequest("translation:https://tocbox.example/book/1#list", { ...meta });
+  assert.deepStrictEqual(calls, ["https://tocbox.example/book/1"], "the page itself is the list, no chapter is asked for");
+  assert.deepStrictEqual(Array.from(sent.find((m) => m.type === "list:apply").found.chapters, (c) => c[2]), ["https://tocbox.example/r/a7", "https://tocbox.example/r/k2", "https://tocbox.example/r/p9"], "its chapters");
 
   // ---- a site whose pages a script fills in: a rule the person made (Detect with AI) reads its data instead ----
   const dataSpec = ctx.UserRules.validate({

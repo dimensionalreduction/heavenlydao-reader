@@ -68,16 +68,24 @@
   // for a translation of the chapter itself. Which sites can be read, and how, is in raw-sources.js.
   const inflight = new Set();
   // One download at a time with a pause between them (the sources ask for a gentle pace), so asking for a few chapters stays polite.
-  let lastFetch = Promise.resolve();
   const RAW_GAP_MS = 1000;
   const MAX_PARTS = 12; // some sites split a chapter into several pages
-  const turn = (gap) => {
-    const mine = lastFetch.then(() => new Promise((r) => setTimeout(r, gap || RAW_GAP_MS)));
-    lastFetch = mine.catch(() => {});
-    return mine;
-  };
+  // Two lines: the chapters of a long list (an import's, Download ahead's: meta.behind, said with their key) go only when nothing else is waiting, so a chapter opened
+  // in another novel meanwhile is next, not after hundreds.
+  const first = [], behind = [];
+  let turning = false;
+  const turn = (gap, key) => new Promise((go) => { (key ? behind : first).push({ go, key, gap: gap || RAW_GAP_MS }); nextTurn(); });
+  function nextTurn() {
+    if (turning) return;
+    const t = first.shift() || behind.shift();
+    if (!t) return;
+    turning = true;
+    setTimeout(() => { turning = false; t.go(); nextTurn(); }, t.gap);
+  }
+  // One of a long list asked for again by itself (it was opened): it goes with the first
+  const hurry = (key) => { const at = behind.findIndex((t) => t.key === key); if (at >= 0) first.push(...behind.splice(at, 1)); };
 
-  // A source site's page. A site behind a bot check (Cloudflare) answers the extension's own request with HTTP 403. When the browser has passed the check, the
+  // A source site's page. A site behind a bot check (Cloudflare) answers the extension's own request with HTTP 403 (or its check with a 503). When the browser has passed the check, the
   // pass is often kept where only the site's own pages send it: it is brought over (BookVisit.bringPass, what WebToEpub does) and the request made again, with
   // no tab at all. When there is no pass yet, the page is asked for from inside a tab of the site (BookVisit.fetchIn: the tab opens in the background, the person
   // may be asked to tick a box in it; passing brings the pass over too, so the requests after it are the extension's own again). A site that refuses even then
@@ -102,40 +110,98 @@
     const type = r.type || "";
     return { res: { ok: r.status >= 200 && r.status < 300, status: r.status, url: r.url || url, headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? type : null) }, arrayBuffer: async () => bytes.buffer, text: async () => new TextDecoder().decode(bytes) } };
   }
+  // (a check sent with "too many requests" or "unavailable" is no site that asks to be left alone for a while: ranobes.com after ten pages)
+  async function sentCheck(res) {
+    if (res.status !== 503 && res.status !== 429) return false;
+    try {
+      return RawSources.isCheckPage(new TextDecoder().decode(await (res.clone ? res.clone() : res).arrayBuffer()), res.status);
+    } catch (e) {
+      return false;
+    }
+  }
+  const refused = async (res) => res.status === 403 || (await sentCheck(res));
   async function fetchSite(url, options, onCheck) {
     const host = RawSources.hostOf(url);
     const get = !(options && options.method && options.method !== "GET"); // (the site's tab asks with a GET: a POST is the extension's own, with the pass)
     if (get && (viaTab.get(host) || 0) > Date.now()) {
       const got = await tabFetch(url);
-      if (got.res) return got.res;
+      if (got.res && !(await sentCheck(got.res))) return got.res;
       viaTab.delete(host); // the tab did not help this time: the extension asks by itself again
     }
     const res = await fetch(url, options);
-    if (res.status !== 403) return res;
+    if (!(await refused(res))) return res;
     if (await bringPass(url)) {
       const again = await fetch(url, options); // the browser had passed the check: with the pass, the site answers
-      if (again.status !== 403) return again;
+      if (!(await refused(again))) return again;
     }
-    if (!get) return res;
+    if (!get) {
+      if (res.status !== 403) res.refusal = CHECK_SAID;
+      return res;
+    }
     if (onCheck) await onCheck();
     const got = await tabFetch(url);
-    if (got.res) {
+    if (got.res && !(await sentCheck(got.res))) {
       // (the tab passed the check and the pass came over: the next request is the extension's own again. Refused again so soon, the tab it is.)
       if (Date.now() - (tabHelped.get(host) || 0) < TAB_AGAIN_MS) viaTab.set(host, Date.now() + VIA_TAB_MS);
       tabHelped.set(host, Date.now());
       return got.res;
     }
-    res.refusal = got.error;
+    res.refusal = got.error || CHECK_SAID;
     return res;
   }
-  const said = (res) => "HTTP " + res.status + (res.refusal ? " (" + res.refusal + ")" : "");
+  const said = (res) => (res.status ? "HTTP " + res.status + (res.refusal ? " (" + res.refusal + ")" : "") : res.refusal);
+
+  // A site's page read as its own tab shows it (BookVisit.shown): for a site whose rule says so (toc.shown: its list; shown: its chapters), and for one that refuses its
+  // own tab's requests too, whose pages the browser shows all the same. want: what is looked for on it ({ list, text, images }: selectors). Answers what fetch would.
+  const SHOWN_NEXT = /#p2pread-next=(\d+)$/; // (the next page of a list that pages with a button: no address of its own, UserRules toc.pages "button")
+  async function shownPage(url, want) {
+    const press = SHOWN_NEXT.exec(url);
+    const at = String(url).replace(SHOWN_NEXT, "");
+    if (typeof SiteAccess !== "undefined") await SiteAccess.guard(at);
+    const args = [at, want || {}, press ? { page: Number(press[1]) } : undefined];
+    const r = await Promise.resolve(direct && typeof BookVisit !== "undefined" ? BookVisit.shown(...args) : ext.runtime.sendMessage({ type: "site:shown", url: args[0], want: args[1], press: args[2] })).catch((e) => ({ ok: false, error: e && e.message }));
+    const head = { headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "text/html; charset=utf-8" : null) }, shown: true };
+    if (!r || !r.ok) return { ...head, ok: false, status: 0, url: at, refusal: (r && r.error) || "the site's tab did not answer", arrayBuffer: async () => new ArrayBuffer(0) };
+    if (r.end) return { ...head, ok: false, status: 404, url, arrayBuffer: async () => new ArrayBuffer(0) }; // (no page after that one)
+    return { ...head, ok: true, status: 200, url: press ? url : r.url || at, empty: !!r.empty, pictures: r.pictures || null, arrayBuffer: async () => new TextEncoder().encode(r.html || "").buffer };
+  }
+  const asShown = new Map(); // host -> until when its pages are read as its tab shows them (it refuses them any other way)
+  // shown: the rule says its pages are read so (what is looked for on them), or nothing: asked for, and read so only when the site refuses every other way
+  async function fetchPageOf(url, shown, want, onCheck) {
+    const host = RawSources.hostOf(url);
+    if (shown || (asShown.get(host) || 0) > Date.now()) {
+      if (onCheck && !shown) await onCheck();
+      return shownPage(url, shown || want);
+    }
+    const res = await fetchSite(url, { credentials: "include" }, onCheck);
+    if (res.status !== 403 || !/refuses its own tab/.test(res.refusal || "")) return res; // (a check that was not passed in the tab, or a site that says no to the browser too: said as it is)
+    const seen = await shownPage(url, want);
+    if (!seen.ok || seen.empty) return res;
+    asShown.set(host, Date.now() + VIA_TAB_MS);
+    return seen;
+  }
+  // ... a chapter's page, for its site's rule
+  const chapterWant = (rule) => ({ text: (rule && !rule.images && rule.selector) || (rule && rule.textToo && rule.selector) || "", images: (rule && rule.images) || "" });
+  const fetchChapterPage = (url) => {
+    const rule = RawSources.ruleFor(url);
+    return fetchPageOf(url, rule && rule.shown, chapterWant(rule));
+  };
+  // The site's bot check sent in place of a page, with a status that says all is well (requiemtls.com): said as what it is, not as a page with nothing on it
+  const isCheckPage = (html) => RawSources.isCheckPage(html);
+  const CHECK_SAID = "the site sent its bot check instead of the page";
 
   // Where a chapter's text is read from when it is not its page: the site's data for it (a rule's textUrl, for a site whose pages a script fills in), else null.
   const textAddress = (url) => {
     const rule = RawSources.ruleFor(url);
     return (rule && rule.textUrl && rule.textUrl(url)) || null;
   };
-  const fetchChapter = (url) => fetchSite(textAddress(url) || url, { credentials: "include" });
+  // (a rule that reads its chapters in a tab of their own, rule.ownTab: nothing is fetched for it here, readChapter hands it the address)
+  const fetchChapter = (url) => {
+    const rule = RawSources.ruleFor(url);
+    if (rule && rule.ownTab && typeof rule.readOwn === "function") return Promise.resolve({ ok: true, status: 200, url, own: true, headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(0) });
+    const data = textAddress(url);
+    return data ? fetchSite(data, { credentials: "include" }) : fetchChapterPage(url);
+  };
 
   // The text of a chapter, from the response for its first page (or for its data: fetchChapter); follows the "next part" links of sites that split chapters.
   // `address`: the chapter's own address, when the response is not for it (its data may be elsewhere on the site, like api.example.com).
@@ -151,8 +217,20 @@
 
   // A book of one chapter whose pictures are each on a page of their own (a rule's toc.gallery: nhentai.net/g/<id>/, its pages /g/<id>/1/ ... /26/): every page is
   // fetched, a few at a time and gently, and its picture taken (the rule's `images`, else the page's one big picture). -> the pictures' addresses, in the pages' order.
-  // onProgress(done, all): the pages read so far.
-  async function galleryPictures(pages, rule, onProgress) {
+  // onProgress(done, all): the pages read so far. A site that says it is asked too fast (429, 503: nhentai.net after 20 pages in a row) is given the time it asks for, else
+  // 15 seconds, then 30, 60..., with no page asked meanwhile, and asked more slowly after it (onNote says so).
+  async function galleryPictures(pages, rule, onProgress, onNote) {
+    let holdUntil = 0; // (no page is asked before this)
+    let nextStart = 0;
+    let slower = 0; // the pause between two pages, once the site has asked for one
+    const pace = async () => {
+      for (;;) {
+        const at = Math.max(holdUntil, nextStart);
+        if (at <= Date.now()) break;
+        await sleep(at - Date.now());
+      }
+      nextStart = Date.now() + slower;
+    };
     const pictureOf = (doc, url) => {
       if (rule.images) {
         const urls = ImageChapter.urlsOf(doc, rule.images, url);
@@ -169,8 +247,19 @@
       return best ? [best.u] : [];
     };
     const fetchOne = async (u, i) => {
-      const res = await fetchSite(u, { credentials: "include" });
-      if (!res.ok) throw Object.assign(new Error(said(res) + " for page " + (i + 1) + " of " + pages.length), { fatal: res.status === 404 || res.status === 410 });
+      let res = null;
+      for (let attempt = 0; ; attempt++) {
+        await pace();
+        res = await fetchChapterPage(u);
+        if ((res.status !== 429 && res.status !== 503) || res.refusal || attempt >= MAX_TOC_RETRIES) break; // (refusal: its check, not passed)
+        if (Date.now() < holdUntil) { attempt--; continue; } // (the other page asked beside this one was told so already: one wait for both)
+        const ms = Math.min(retryAfterMs(res) || 15000 * 2 ** attempt, 180000);
+        holdUntil = Date.now() + ms;
+        slower = Math.min(slower ? Math.round(slower * 1.5) : 1500, 10000);
+        log("a book's pages: the site asked to slow down", u, Math.round(ms / 1000) + "s");
+        if (onNote) onNote("the site asked to wait " + Math.max(1, Math.ceil(ms / 1000)) + " s (page " + (i + 1) + " of " + pages.length + ")");
+      }
+      if (!res.ok) throw Object.assign(new Error(said(res) + " for page " + (i + 1) + " of " + pages.length), { fatal: [404, 410, 429, 503].includes(res.status) });
       const html = RawSources.decode(new Uint8Array(await res.arrayBuffer()), res.headers && res.headers.get && res.headers.get("content-type"), rule);
       const urls = pictureOf(new DOMParser().parseFromString(RawSources.stripScripts(html), "text/html"), res.url || u);
       if (!urls.length) throw new Error("no picture on page " + (i + 1) + " of " + pages.length + " (open it once in the browser to pass the site's check)");
@@ -199,40 +288,217 @@
   // What is said when that did not work either: what to do about a site that has changed
   const changed = (sp, why) => "this chapter's pictures are not where the site's rule says (the list " + sp.name + " in the page's script), and opening the chapter did not find them (" + why + "). If the site has changed, run Detect with AI on the book's page again";
 
+  // ---------- a chapter's next pages that the list does not have; chapters the list is missing ----------
+  // A rule with parts reads a next page as more of the chapter when its address is the chapter's own with a page number put in (RawSources.partOf). Any
+  // rule reads the pages after those with the novel's chapter list (a site that names each page anew: /novel/3434 -> /novel/9xk2; one whose rule does not
+  // know it splits chapters): the pages from the next link on that the list does not have are more of this chapter when
+  //   - the list numbers this chapter and its next one after the other (2 -> 3; or neither has a number): they lead to the list's next chapter;
+  //   - the list skips (3 -> 5): their heading says this chapter's number (3). One whose heading says a number the list skips (4) is a chapter the list is
+  //     missing: it is added to the list after this one (the library's addFoundChapter), whatever the rule (missingAfter);
+  //   - this is the list's last chapter: their heading says its number.
+  // A heading says a number only the way the list's titles say theirs (RawSources.numberForm: "Chapter 4", not a page count "4/5").
+  const MAX_UNLISTED = 3; // such pages in one chapter
+  const sameAddress = (u, plain) => {
+    try {
+      const x = new URL(RawSources.canonicalUrl(u) || u);
+      x.hash = "";
+      if (plain) x.search = ""; // (a list whose addresses have no query: one on a link is only tracking)
+      return x.host.replace(/^www\./, "") + x.pathname.replace(/\/$/, "") + x.search;
+    } catch (e) {
+      return String(u || "");
+    }
+  };
+  // -> { has(url), after, same(u, v), a, b, gap, last, forms, row } for the chapter at `url` in the list [{ url, title }], or null (not in it; numbers that go
+  // back; its last chapter, when that says no number)
+  function listContext(chapters, url) {
+    const plain = !chapters.some((c) => /\?/.test(c.url));
+    const all = chapters.map((c) => sameAddress(c.url, plain));
+    const i = all.indexOf(sameAddress(url, plain));
+    if (i < 0) return null;
+    const a = RawSources.numberOf(chapters[i].title);
+    const forms = new Set(chapters.slice(i, i + 2).map((c) => RawSources.numberForm(c.title)).filter((f) => f !== null)); // (how the list says its numbers)
+    const set = new Set(all);
+    const at = { has: (u) => set.has(sameAddress(u, plain)), same: (u, v) => sameAddress(u, plain) === sameAddress(v, plain), plainOf: (u) => sameAddress(u, plain), a, forms, row: chapters[i].url };
+    if (i + 1 >= all.length) return a !== null && forms.size ? { ...at, after: "", b: null, gap: false, last: true, beyond: "" } : null;
+    const b = RawSources.numberOf(chapters[i + 1].title);
+    const gap = a !== null && b !== null && b > a + 1;
+    if (!gap && !(a === null && b === null) && !(a !== null && b !== null && b > a)) return null; // (3, 3.5, 4 are one after the other)
+    return { ...at, after: chapters[i + 1].url, b, gap, last: false, beyond: all[i + 2] || "" };
+  }
+  const listsRead = new Map(); // the chapter index's key -> { at, chapters: [{ url, title }] }
+  const unlistedMissed = new Map(); // the chapter index's key -> times the pages it lacks led elsewhere (3: no more tries for that novel)
+  async function listRows(url) {
+    if (typeof LibraryHost === "undefined" || !LibraryHost.call || typeof Chapters === "undefined") return null;
+    const key = Chapters.bindingKeyOfChapter("translation:" + url);
+    if (!key) return null;
+    let got = listsRead.get(key);
+    if (!got || Date.now() - got.at > 60 * 1000) {
+      const r = await LibraryHost.call("api", ["GET", "/api/chapter-index?key=" + encodeURIComponent(key)]).catch(() => null);
+      const ix = r && Array.isArray(r.indexes) ? r.indexes.find((x) => x.key === key) : null;
+      got = { at: Date.now(), chapters: ix && Array.isArray(ix.chapters) ? ix.chapters.map((c) => ({ url: c[2], title: c[3] || c[1] })) : [] };
+      listsRead.set(key, got);
+    }
+    return { key, chapters: got.chapters };
+  }
+  async function listAround(url) {
+    const rule = RawSources.ruleFor(url);
+    if (!rule || rule.readOwn || rule.fromHtml) return null; // (a rule that reads a chapter itself)
+    const l = await listRows(url);
+    if (!l || (unlistedMissed.get(l.key) || 0) >= 3) return null;
+    const ctx = listContext(l.chapters, url);
+    return ctx && { ...ctx, key: l.key, missed: () => unlistedMissed.set(l.key, (unlistedMissed.get(l.key) || 0) + 1) };
+  }
+  // From `from` (the next link of the chapter's last page so far): the pages the list does not have, each read with readPage(doc, url, html) (null: nothing
+  // of the chapter on it). -> { pages, next, missing } (missing: { url, title } of a chapter the list skips, which `next` is) or null (not this chapter's)
+  async function unlistedPages(from, list, readPage) {
+    const pages = [];
+    let at = from;
+    for (let n = 0; n < MAX_UNLISTED && at && !list.has(at) && RawSources.ruleFor(at); n++) {
+      await turn();
+      const res = await fetchChapterPage(at);
+      const url = res.url || at;
+      if (!res.ok || list.has(url)) break;
+      const rule = RawSources.ruleFor(url);
+      const html = RawSources.decode(new Uint8Array(await res.arrayBuffer()), res.headers && res.headers.get && res.headers.get("content-type"), rule);
+      const doc = new DOMParser().parseFromString(RawSources.stripScripts(html), "text/html");
+      const next = RawSources.nextChapter(doc, url);
+      if (list.gap || list.last) {
+        // (the list skips, or this is its last chapter: each page says which chapter it is)
+        const h = RawSources.headingNumber(doc, list.forms);
+        if (list.gap && h && h.n > list.a && h.n < list.b) return { pages, next: at, missing: { url: RawSources.canonicalUrl(url) || url, title: h.title } };
+        if (!h || h.n !== list.a) return pages.length ? { pages, next: at } : null;
+      }
+      const read = readPage(doc, url, html);
+      if (!read) break;
+      pages.push(read);
+      if (next && list.after && list.same(next, list.after)) return { pages, next };
+      at = next;
+    }
+    if ((list.gap || list.last) && pages.length) return { pages, next: at };
+    if (list.missed && !list.gap && !list.last) list.missed();
+    return null;
+  }
+  // After a chapter is read: its next link, when the list skips a number after it and does not have that page, is a chapter the list is missing if the page's
+  // heading says a number in between (and its own next link is not the chapter after the list's next, which would make it that one under another address)
+  async function missingAfter(url, nextUrl, found) {
+    if (!nextUrl && !found) return;
+    const l = await listRows(url).catch(() => null);
+    if (!l) return;
+    const ctx = listContext(l.chapters, url);
+    if (!ctx || !ctx.gap) return;
+    let hit = found || null;
+    if (!hit) {
+      if (ctx.has(nextUrl) || !RawSources.ruleFor(nextUrl) || RawSources.hostOf(nextUrl) !== RawSources.hostOf(url)) return;
+      await turn();
+      const res = await fetchChapterPage(nextUrl);
+      const at = res.url || nextUrl;
+      if (!res.ok || ctx.has(at)) return;
+      const html = RawSources.decode(new Uint8Array(await res.arrayBuffer()), res.headers && res.headers.get && res.headers.get("content-type"), RawSources.ruleFor(at));
+      const doc = new DOMParser().parseFromString(RawSources.stripScripts(html), "text/html");
+      const h = RawSources.headingNumber(doc, ctx.forms);
+      if (!h || h.n <= ctx.a || h.n >= ctx.b) return;
+      const own = RawSources.nextChapter(doc, at);
+      if (own && ctx.beyond && ctx.plainOf(own) === ctx.beyond) return;
+      hit = { url: RawSources.canonicalUrl(at) || at, title: h.title };
+    }
+    const r = await LibraryHost.call("api", ["POST", "/api/chapter-index/found", { key: l.key, after: ctx.row, url: hit.url, title: hit.title }]).catch((e) => ({ error: e.message }));
+    listsRead.delete(l.key);
+    log("a chapter the list is missing", hit.url, "after", url, r && r.error ? r.error : "added");
+  }
+
   // The text of a chapter, from the response for its first page; follows the "next part" links of sites that split chapters. A chapter that is pictures
   // (the rule says where they are) comes back as { text: "", urls, next } instead (and again(): the pictures found anew, for a list in the page's script whose
   // pictures did not come). onProgress(done, all): a gallery's pages read so far (galleryPictures). onNote(text): what is going on.
-  async function readChapter(res, address, onProgress, onNote) {
+  // list: the chapter's place in the novel's chapter list (listAround): the pages after it that the list does not have are more of it (unlistedPages).
+  async function readChapter(res, address, onProgress, onNote, list) {
     const parts = [];
     const illustrations = []; // the addresses of the pictures between the paragraphs (a rule with illustrations), numbered in the text as ImageChapter.mark
     const page = res.url; // the chapter's first page: the Referer its pictures are asked for with
     let next = null; // the next chapter, from the last part's own link
+    let pics = null; // a chapter of pictures over more pages (a rule with parts): the pictures of its pages so far
+    let missing = null; // a chapter the list is missing, which the next link leads to (unlistedPages)
     let url = res.url;
     const rule = RawSources.ruleFor(address || url);
     if (!rule) throw new Error("the source is " + (RawSources.hostOf(url) || "unknown") + ", which this extension cannot read yet");
+    if (typeof rule.readOwn === "function") {
+      // a rule that reads a chapter itself (rule.readOwn(address, the page's text or null, where it came from) -> { text } or { urls }, and next)
+      if (!res.ok) throw new Error(said(res));
+      const html = res.own ? null : RawSources.decode(new Uint8Array(await res.arrayBuffer()), res.headers && res.headers.get && res.headers.get("content-type"), rule);
+      const read = await rule.readOwn(address || url, html, url);
+      if (read && read.urls && read.urls.length) return { text: "", urls: read.urls, next: read.next || null, page };
+      if (!read || !read.text) throw new Error("no chapter text or pictures were found");
+      return { text: read.text, next: read.next || null, illustrations: [], page };
+    }
     for (let n = 0; n < MAX_PARTS; n++) {
       if (!res.ok) throw new Error(said(res));
       const html = RawSources.decode(new Uint8Array(await res.arrayBuffer()), res.headers && res.headers.get && res.headers.get("content-type"), rule);
       if (rule.fromHtml) { // the text is not in the page's elements (encrypted, built by a script): the rule reads it from the HTML itself
         const read = await rule.fromHtml(html, url);
+        if (read && read.urls && read.urls.length) return { text: "", urls: read.urls, next: read.next || null, page: address || page }; // (a comic's, listed in the site's data)
         if (!read || !read.text) throw new Error("no chapter text on the page (is this browser signed in to " + RawSources.hostOf(url) + "? open the chapter there once)");
         return { text: read.text, next: read.next || null };
       }
+      if (!parts.length && !pics && isCheckPage(html)) throw new Error(CHECK_SAID + " (open the chapter once in this browser)");
       const doc = new DOMParser().parseFromString(RawSources.stripScripts(html), "text/html");
       // a book of one chapter, a picture on each of its pages: this is the book's page, and its links lead to them
       const gallery = n === 0 && rule.toc && typeof rule.toc.galleryPages === "function" ? rule.toc.galleryPages(doc, url) : [];
-      if (gallery.length) return { text: "", urls: await galleryPictures(gallery, rule, onProgress), next: null, page };
+      if (gallery.length) return { text: "", urls: await galleryPictures(gallery, rule, onProgress, onNote), next: null, page };
       const scripted = typeof rule.picturesFromHtml === "function";
       if (rule.images || rule.pictures || scripted || !rule.selector) { // a chapter that is pictures: their addresses, in order (savePictures fetches them)
         // the rule's own <img> elements first, else the list in the page's script (rule.scriptPictures, a page whose script draws them), else the list in the page's
         // own data (an Astro page: ImageChapter.urlsFromProps); a rule with neither a text selector nor pictures' selector (only a chapter list saved) reads such a page too
         let urls = rule.images ? ImageChapter.urlsOf(doc, rule.images, url) : [];
+        if (res.pictures && res.pictures.length > urls.length) urls = res.pictures.slice(0, ImageChapter.MAX_PAGES); // (read as shown, the page scrolled through)
         let listed = false; // (they are the list in the page's script)
-        if (!urls.length && scripted) listed = (urls = rule.picturesFromHtml(html, url)).length > 0;
+        // (the longer of the two: mangakatana.com's page is sent with one <img> to hold the place, its 28 pictures in the script)
+        const inScript = scripted ? rule.picturesFromHtml(html, url) : [];
+        if (inScript.length > urls.length) {
+          urls = inScript;
+          listed = true;
+        }
         if (!urls.length) urls = ImageChapter.urlsFromProps(doc, url);
         const pageUrl = url;
         const again = listed ? () => picturesAgain(html, pageUrl, rule.scriptPictures, onNote) : undefined;
-        if (urls.length) return { text: "", urls, next: RawSources.nextChapter(doc, url), page, again };
+        // the chapter's last page: then the pages after it that the list does not have, before its next chapter (a site whose pages' addresses say nothing)
+        const picturesOn = (d, u, h) => {
+          let x = rule.images ? ImageChapter.urlsOf(d, rule.images, u) : [];
+          const y = scripted ? rule.picturesFromHtml(h, u) : [];
+          if (y.length > x.length) x = y;
+          return x.length ? x : ImageChapter.urlsFromProps(d, u);
+        };
+        const finish = async (all, d, u, extra) => {
+          const nxt = RawSources.nextChapter(d, u);
+          if (list && nxt && !list.has(nxt)) {
+            const more = await unlistedPages(nxt, list, (d2, u2, h2) => {
+              const got = picturesOn(d2, u2, h2).filter((x) => !all.includes(x));
+              return got.length ? got : null;
+            });
+            if (more) return { text: "", urls: [...all, ...more.pages.flat()].slice(0, ImageChapter.MAX_PAGES), next: more.next, page, missing: more.missing };
+          }
+          return { text: "", urls: all, next: nxt, page, ...extra };
+        };
+        if (pics) {
+          // a later page of the chapter: its pictures after the others, until a page with none new (the last page again) or none at all
+          const fresh = urls.filter((u) => !pics.includes(u));
+          pics.push(...fresh.slice(0, ImageChapter.MAX_PAGES - pics.length));
+          const more = fresh.length && pics.length < ImageChapter.MAX_PAGES ? RawSources.nextPart(doc, url, rule, page) : null;
+          if (!more || !RawSources.ruleFor(more)) return finish(pics, doc, url);
+          await turn();
+          res = await fetchChapterPage(more);
+          url = res.url || more;
+          if (!res.ok) return { text: "", urls: pics, next: null, page };
+          continue;
+        }
+        const more = urls.length ? RawSources.nextPart(doc, url, rule, page) : null;
+        if (more && RawSources.ruleFor(more)) { // (the chapter goes on over more pages: theirs are read too)
+          pics = urls.slice();
+          await turn();
+          res = await fetchChapterPage(more);
+          url = res.url || more;
+          if (!res.ok) return { text: "", urls: pics, next: RawSources.nextChapter(doc, pageUrl), page };
+          continue;
+        }
+        if (urls.length) return finish(urls, doc, url, { again });
         const locked = typeof rule.locked === "function" ? rule.locked(doc) : ""; // (a chapter the site keeps for its members for now)
         if (locked) throw new Error(locked);
         if (scripted) {
@@ -241,7 +507,7 @@
           if (found.urls.length) return { text: "", urls: found.urls, next: RawSources.nextChapter(doc, url), page };
           throw new Error(changed(rule.scriptPictures, found.why));
         }
-        if (rule.images || rule.pictures) throw new Error("no pictures on the page (open it once in the browser to pass the site's check)");
+        if ((rule.images || rule.pictures) && !rule.textToo) throw new Error("no pictures on the page (open it once in the browser to pass the site's check)");
       }
       const read = RawSources.readText(doc, rule, url, illustrations.length);
       const text = read.text;
@@ -267,17 +533,37 @@
         if (!parts.length) throw new Error("no chapter text on the page (open it once in the browser to pass the site's check)");
         break;
       }
-      parts.push(text);
-      const part = RawSources.nextPart(doc, url, rule);
-      if (!part || !RawSources.ruleFor(part)) {
+      if (parts.includes(text)) { // (a page seen before under another address: the chapter is all in)
         next = RawSources.nextChapter(doc, url);
         break;
       }
+      parts.push(text);
+      const part = RawSources.nextPart(doc, url, rule, page);
+      if (!part || !RawSources.ruleFor(part)) {
+        next = RawSources.nextChapter(doc, url);
+        if (list && next && !list.has(next)) {
+          // (the pages after it that the chapter list does not have, before its next chapter: a site whose pages' addresses say nothing)
+          let at = illustrations.length;
+          const more = await unlistedPages(next, list, (d, u) => {
+            const r = RawSources.readText(d, rule, u, at);
+            if (!r.text || parts.includes(r.text)) return null;
+            at += r.urls.length;
+            return r;
+          });
+          if (more) {
+            for (const r of more.pages) { parts.push(r.text); illustrations.push(...r.urls); }
+            next = more.next;
+            missing = more.missing || null;
+          }
+        }
+        break;
+      }
       await turn();
-      res = await fetchSite(part, { credentials: "include" });
+      res = await fetchChapterPage(part);
       url = res.url || part;
     }
-    return { text: parts.join("\n"), next, illustrations, page };
+    if (pics) return { text: "", urls: pics, next: null, page }; // (more pages than MAX_PARTS)
+    return { text: parts.join("\n"), next, illustrations, page, missing };
   }
 
   // When a chapter is asked for together with the ones after it, the next one is requested here, as soon as this one has told us where it
@@ -310,7 +596,7 @@
       const existing = await store.getTranslation(ownKey);
       if (existing && existing.translated) return report(key, "done", meta);
       report(key, "queued", meta);
-      await turn();
+      await turn(0, meta.behind && key);
       report(key, "downloading", meta);
       const lookup = await fetch("https://wtr-lab.com/api/reader/get", {
         method: "POST",
@@ -415,6 +701,7 @@
 
   async function saveWtrSource(key, meta) {
     const m = WTR_KEY.exec(key);
+    if (!meta.behind) hurry(key);
     if (!m || inflight.has(key)) return;
     if (meta.findNext) return refreshWtrList(key, meta); // for a site chapter, "find the next chapter" is: read the novel's list again
     if (meta.source === WTR_OWN) return saveWtrOwn(key, meta);
@@ -433,7 +720,7 @@
         if (have && have.translated) return report(key, "done", meta);
       }
       report(key, "queued", meta);
-      await turn();
+      await turn(0, meta.behind && key);
       report(key, "downloading", meta);
       const lookup = await fetch("https://wtr-lab.com/api/reader/get", {
         method: "POST",
@@ -595,13 +882,13 @@
         if (part.length <= savedCount) return; // (a newest-first list has nothing to show until its second page is in)
         savedAt = Date.now();
         savedCount = part.length;
-        const found = { kind: "toc", tocUrl: part.tocUrl || chapterUrl, chapters: part.map((c) => [c.num, c.title, c.url]), quick: true };
+        const found = { kind: "toc", asked: chapterUrl, tocUrl: part.tocUrl || chapterUrl, chapters: part.map((c) => [c.num, c.title, c.url]), quick: true };
         saving = saving.then(() => apply(found)).then((reply) => { if (reply && reply.error) log("partial chapter list not saved", chapterUrl, reply.error); }, () => {});
       }, () => stopped.has(key));
       await saving; // (so a partial list can never land after the whole one)
       // (a rule the person made on a page that a script fills in: the list was on the page they saw, not on the page the site sends)
       if (!chapters.length) throw new Error("the chapter list page had no chapters" + (toc.rule.user && !toc.rule.toc.data ? " (if a script fills in this site's pages, run Detect with AI on the novel's page again)" : ""));
-      const found = { kind: "toc", tocUrl: chapters.tocUrl, chapters: chapters.map((c) => [c.num, c.title, c.url]) };
+      const found = { kind: "toc", asked: chapterUrl, tocUrl: chapters.tocUrl, chapters: chapters.map((c) => [c.num, c.title, c.url]) };
       // first with the site's own titles, so the list is in the library at once; then again with the titles translated (minutes for a long list)
       const reply = await apply({ ...found, quick: true });
       if (reply && reply.error) throw new Error(reply.error);
@@ -614,7 +901,7 @@
       if (e && e.partial && e.partial.length) {
         // what was read before it failed is still the start of the list: keep it, so the library shows it
         const watch = { source: RawSources.hostOf(chapterUrl), novel: "", known: 0 };
-        const found = { kind: "toc", tocUrl: e.partial.tocUrl || chapterUrl, chapters: e.partial.map((c) => [c.num, c.title, c.url]), quick: true };
+        const found = { kind: "toc", asked: chapterUrl, tocUrl: e.partial.tocUrl || chapterUrl, chapters: e.partial.map((c) => [c.num, c.title, c.url]), quick: true };
         const saved = await Promise.resolve(direct ? Watcher.apply(watchDeps, watch, found, Date.now()) : ext.runtime.sendMessage({ type: "list:apply", watch, found })).catch(() => null);
         if (saved && !saved.error) message += " (the " + e.partial.length + " chapters read so far are in the library; refresh again to read the rest)";
       }
@@ -645,27 +932,46 @@
 
   // A book on a source site, from its page: the page's standard metadata completed through the site's selectors (the built-in ones fill what it
   // leaves empty, the person's own picks win), or the selectors alone for a page with no metadata.
-  async function sourceDetails(url) {
+  // edits: { title, author, cover, synopsis } typed over what the page says (Import › From a link), put in before the book is translated and kept
+  async function sourceDetails(url, look, edits) { // (look: only a look, for Import › From a link: no visit, nothing translated)
     if (typeof BookCapture === "undefined") throw new Error("this extension build cannot read book pages");
     // (a site with only book parts saved for it, from "Detect with AI" on its book's page, has no chapter rule but is read for its details all the same)
     const rule = RawSources.ruleFor(url);
-    const hasBook = typeof UserRules !== "undefined" && !!UserRules.bookTable(UserRules.current())[RawSources.hostOf(url)];
-    if (!rule && !hasBook) throw new Error((RawSources.hostOf(url) || "that site") + " is not a site this extension reads (add a rule for it from its popup first)");
-    await turn();
+    const hasBook = typeof UserRules !== "undefined" && !!UserRules.bookAt(UserRules.current(), url);
+    const any = !!look || !!edits; // (Import › From a link: whatever page the person gives, a rule or not; its title is enough)
+    // what the window shows of a book the engine's own reading has nothing of (its page refused, or its details drawn by its script)
+    const typedBook = () => (edits && edits.title ? { id: BookCapture.bookIdOf(url), source: RawSources.hostOf(url), url: url.split("#")[0], rawTitle: "", authorRaw: "", category: "", status: "", cover: "", listUrl: url.split("#")[0], synopsis: [] } : null);
+    let book = null;
+    if (!rule && !hasBook && !any) throw new Error((RawSources.hostOf(url) || "that site") + " is not a site this extension reads (add a rule for it from its popup first)");
+    await turn(look ? 1 : 0); // (a look is one request someone is waiting for: no pause of its own, after whatever is already asked)
     let res = null;
+    const inTab = rule && rule.toc && rule.toc.shown; // (a site whose book pages are read as their tab shows them)
     try {
-      res = await fetch(url, { credentials: "include" });
+      res = inTab ? await shownPage(url, { list: inTab.list }) : await fetch(url, { credentials: "include" });
+      if (inTab && !res.ok) res = null;
     } catch (e) {
       res = null; // (a bare network failure: the site may refuse requests that are not a page visit)
     }
+    if (look && (!res || res.status === 403 || res.status === 429 || res.status === 503)) throw new Error(res ? "the site answered HTTP " + res.status + " (Import opens the page to read it)" : "the site could not be reached");
     if (!res || res.status === 403 || res.status === 429 || res.status === 503) {
       // A site that refuses the extension's own request (a bot check answers 403) still answers the browser's: the page is opened in a background tab and the
       // recording script records the book there, then the tab is closed. The record, and the cover copy, are made by that script.
       log("details: the site refused the request, visiting the page instead", url, res && res.status);
       const reply = await Promise.resolve(direct && typeof BookVisit !== "undefined" ? BookVisit.visit(url).then((r) => r, (e) => ({ error: e.message })) : ext.runtime.sendMessage({ type: "book:visit", url }));
-      if (!reply || !reply.ok) throw new Error((res ? "the site answered HTTP " + res.status : "the site could not be reached") + "; opening the page instead did not work either" + (reply && reply.error ? " (" + reply.error + ")" : ""));
-      return { recorded: true, cover: reply.cover || null };
+      if (reply && reply.ok) return { recorded: true, cover: reply.cover || null };
+      book = typedBook();
+      if (!book) throw new Error((res ? "the site answered HTTP " + res.status : "the site could not be reached") + "; opening the page instead did not work either" + (reply && reply.error ? " (" + reply.error + ")" : ""));
     }
+    const edited = async () => {
+      if (edits) {
+        if (edits.title) book.rawTitle = edits.title;
+        if (edits.author) book.authorRaw = edits.author;
+        if (edits.cover) book.cover = edits.cover;
+        if (typeof edits.synopsis === "string") book.synopsis = edits.synopsis.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+      }
+      return BookCapture.toNovelInfo(book, look ? null : await englishOf(BookCapture.textsOf(book)));
+    };
+    if (book) return edited();
     if (!res.ok) throw new Error("the site answered HTTP " + res.status);
     const html = RawSources.decode(new Uint8Array(await res.arrayBuffer()), res.headers && res.headers.get && res.headers.get("content-type"), rule);
     const at = res.url || url;
@@ -673,11 +979,14 @@
     const host = RawSources.hostOf(at);
     const base = RawSources.rawRule(host);
     const builtin = (base && base.book) || null;
-    const mine = typeof UserRules !== "undefined" ? UserRules.bookTable(UserRules.current())[host] || null : null;
+    const mine = typeof UserRules !== "undefined" ? UserRules.bookAt(UserRules.current(), at) : null;
     const together = { selector: (mine && mine.selector) || (rule && rule.selector), book: { ...(builtin || {}), ...((mine && mine.book) || {}) }, fallback: builtin };
-    const book = BookCapture.fillGaps(BookCapture.readBook(doc, at, html), doc, at, builtin, mine && mine.book) || BookCapture.readBookByRule(doc, at, together);
-    if (!book) throw new Error("this page does not look like a book's page (it needs a title and an author, a cover or a synopsis)");
-    return BookCapture.toNovelInfo(book, await englishOf(BookCapture.textsOf(book)));
+    book = BookCapture.fillGaps(BookCapture.readBook(doc, at, html), doc, at, builtin, mine && mine.book) || BookCapture.readBookByRule(doc, at, together, { asBook: any, titleOnly: any })
+      || (any ? BookCapture.pageBook(doc, at) : null) || typedBook();
+    if (!book) throw new Error(any ? "this page has no title" : "this page does not look like a book's page (it needs a title and an author, a cover or a synopsis)");
+    const info = await edited();
+    if (look && info) Object.assign(info, { guessed: !!book.guessed, page: { asked: url, url: at, html } }); // (a look's page is read for the chapter list too, not fetched again: readLink)
+    return info;
   }
 
   // A site novel, from the page data the site itself serves (the build id is in the novel's page, the data file is named from it).
@@ -705,19 +1014,19 @@
     return novel;
   }
 
-  async function refreshBookDetails(key, meta) {
+  async function refreshBookDetails(key, meta, edits) {
     const url = key.replace(/^translation:/, "").replace(/#details$/, "");
     if (inflight.has(key)) return;
     inflight.add(key);
     try {
       report(key, "downloading", meta, undefined, undefined, "reading the book's page");
-      const info = RawSources.hostOf(url) === "wtr-lab.com" ? await wtrDetails(url) : await sourceDetails(url);
+      const info = RawSources.hostOf(url) === "wtr-lab.com" ? await wtrDetails(url) : await sourceDetails(url, false, edits);
       // what became of the cover, said with "done": a copy is kept in your library, whatever the setting says, since
       // the details were asked for now; a site that refuses the download leaves the cover as its address, and says why
       const coverNote = (c) => (!c ? "" : c.ok ? "cover copied" : "cover not copied: " + String(c.error || "it could not be had").slice(0, 80));
       if (info.recorded) { // the page was visited, and the recording script kept the record (and the cover's copy) itself
         report(key, "done", meta, undefined, undefined, coverNote(info.cover));
-        return;
+        return info;
       }
       const saved = await Promise.resolve(direct ? GlossaryServer.saveNovel(info) : ext.runtime.sendMessage({ type: "novel:save", info }));
       if (!saved || !saved.ok) throw new Error("the library did not take the details" + (saved && saved.error ? " (" + saved.error + ")" : ""));
@@ -727,6 +1036,7 @@
         if (copied && !copied.ok) log("cover not copied", info.id, copied.error);
       }
       report(key, "done", meta, undefined, undefined, coverNote(copied));
+      return info;
     } catch (e) {
       log("book details failed", key, e && e.message);
       report(key, "failed", meta, e && e.message);
@@ -734,6 +1044,171 @@
     } finally {
       inflight.delete(key);
     }
+  }
+
+  // ---------- a book from a link (the library site's Import › From a link) ----------
+  // readLink: what the link's page is, with nothing kept: whose rule reads its site (built in, or the person's), the book as its page says it (title, author,
+  // cover, synopsis: not translated; guessed: by its heading alone) and how many chapters its list has, read the rule's way. A site with no rule is read for its
+  // details, with no list. addLink: the
+  // book kept, as Import to library keeps one: its record (Refresh details, which opens the page when the site refuses the request) and its chapter list
+  // (Refresh chapters).
+  const linkOf = (raw) => {
+    let u;
+    try { u = new URL(String(raw || "").trim()); } catch (e) { throw new Error("that is not a link"); }
+    if (!/^https?:$/.test(u.protocol)) throw new Error("that is not a link to a page");
+    u.hash = "";
+    return u.href;
+  };
+  const ruleOfLink = (url) => {
+    const rule = RawSources.ruleFor(url);
+    const book = typeof UserRules !== "undefined" && !!UserRules.bookAt(UserRules.current(), url);
+    return rule ? (rule.user ? "yours" : "built-in") : book ? "yours" : null;
+  };
+  // -> { url, host, rule, book: { title, author, cover, synopsis, id, listUrl } | null, chapters, first, last, bookError, listError } (needsAccess: the site to
+  // allow; wtr: a novel of the translation site: its id, which the site opens itself)
+  async function readLink(raw) {
+    const url = linkOf(raw);
+    const host = RawSources.hostOf(url);
+    if (host === "wtr-lab.com") {
+      const w = typeof WtrTerms !== "undefined" ? WtrTerms.parseWtrUrl(url) : null;
+      return { url, host, wtr: w && w.rawId ? String(w.rawId) : "", slug: (w && w.slug) || "" };
+    }
+    const out = { url, host, rule: ruleOfLink(url), book: null, chapters: 0, first: "", last: "", bookError: "", listError: "" };
+    if (typeof SiteAccess !== "undefined") {
+      try {
+        await SiteAccess.guard(url);
+      } catch (e) {
+        if (e && e.needsAccess) return { ...out, needsAccess: e.needsAccess };
+        throw e;
+      }
+    }
+    const info = await sourceDetails(url, true).catch((e) => ({ error: (e && e.message) || String(e) }));
+    if (info.error) out.bookError = info.error;
+    else out.book = { title: info.title || "", author: info.author || "", cover: info.cover || "", synopsis: String(info.synopsis || "").slice(0, 3000), id: info.id || "", listUrl: info.listUrl || "", guessed: !!info.guessed };
+    const listUrl = (out.book && out.book.listUrl) || url;
+    const toc = RawSources.tocFor(listUrl);
+    if (!toc) return { ...out, listError: "no chapter list rule" };
+    // The chapter list is read after this answers (the details come up at once): linkList says how far it is, with the chapters read so far
+    for (const [u, j] of linkLists) if (j.finished && Date.now() - j.at > 10 * 60 * 1000) linkLists.delete(u);
+    const job = { at: Date.now(), done: 0, total: 1, count: 0, wait: 0, rows: null, partial: null, error: "", finished: false };
+    linkLists.set(url, job);
+    const rowsOf = (list) => list.map((c) => [String(c.title || "").slice(0, 300), c.url]);
+    readList(toc, listUrl, (s) => {
+      Object.assign(job, { done: s.done || 0, total: s.total || 1, count: s.count || 0, wait: s.wait || 0, partial: s.partial || job.partial });
+    }, () => linkLists.get(url) !== job, info.page).then(
+      (list) => { job.rows = rowsOf(list); job.done = job.total; },
+      (e) => { job.error = String((e && e.message) || e); if (e && e.partial) job.rows = rowsOf(e.partial); }
+    ).finally(() => { job.finished = true; job.at = Date.now(); });
+    return { ...out, listing: true };
+  }
+  // -> { finished, done, total (the list's pages), count, wait (seconds the site asked to wait), rows ([[title, url]], in reading order: when there are more than
+  // since, or the list is read), error }
+  const linkLists = new Map(); // the link's address -> its chapter list being read (readLink)
+  function linkList(raw, since) {
+    const job = linkLists.get(linkOf(raw));
+    if (!job) return { finished: true, error: "the list is not being read" };
+    let rows = job.rows;
+    if (!rows && job.partial && job.count > (Number(since) || 0)) {
+      try { rows = job.partial().map((c) => [String(c.title || "").slice(0, 300), c.url]); } catch (e) { rows = null; }
+    }
+    return { finished: job.finished, done: job.done, total: job.total, count: job.rows ? job.rows.length : job.count, wait: job.wait, rows, error: job.error };
+  }
+  // -> { title, bookId, listKey, chapters, listError } (the novel's page on the site: Chapters.numIdOf(listKey || "record:" + bookId))
+  // edits: { title, author, cover, synopsis } typed in the window over what the page said (kept: translated as the page's own would be)
+  async function addLink(raw, title, edits) {
+    const url = linkOf(raw);
+    const info = (await refreshBookDetails("translation:" + url + "#details", { novelName: title }, edits || {})) || {};
+    if (info.recorded && edits && Object.keys(edits).length) await keepEdits(BookCapture.bookIdOf(url), edits).catch((e) => log("edits not kept", e && e.message));
+    const name = info.title || title;
+    const listUrl = info.listUrl || url;
+    let listError = "";
+    if (RawSources.tocFor(listUrl)) await refreshSourceList("translation:" + listUrl + "#list", { novelName: name }).catch((e) => { listError = (e && e.message) || String(e); });
+    else listError = "no chapter list rule";
+    const got = await LibraryHost.call("api", ["GET", "/api/chapter-index?url=" + encodeURIComponent(listUrl)]).catch(() => null);
+    const index = got && Array.isArray(got.indexes) ? got.indexes[0] : null;
+    return { title: name, bookId: info.id || BookCapture.bookIdOf(url), listKey: (index && index.key) || "", chapters: index && Array.isArray(index.chapters) ? index.chapters.length : 0, listError };
+  }
+
+  // ---------- a chapter for an EPUB alone (the window's Download EPUB with "EPUB only" on): read as saveOriginal reads one, and kept nowhere ----------
+  // Asked again and again until it is finished (each answer within LOOSE_WAIT_MS, or as soon as there is news): { finished: false, note } · { finished, text, pictures (how
+  // many: linkPicture), comic } · { finished, error } (asked for after that, it is tried again). The last few read stay in memory for their pictures to be taken.
+  const LOOSE_WAIT_MS = 2000;
+  const loose = new Map(); // the chapter's address -> { finished, note, error, text, pages, comic, news: [resolve] }
+  // its place in the list the window read (listAround is for a novel of the library)
+  function linkAround(url) {
+    const rule = RawSources.ruleFor(url);
+    if (!rule || rule.readOwn || rule.fromHtml) return null;
+    for (const [book, job] of linkLists) {
+      if (!job.rows || !job.rows.some((r) => r[1] === url)) continue;
+      const key = "link:" + book;
+      if ((unlistedMissed.get(key) || 0) >= 3) return null;
+      const ctx = listContext(job.rows.map((r) => ({ title: r[0], url: r[1] })), url);
+      return ctx && { ...ctx, key, missed: () => unlistedMissed.set(key, (unlistedMissed.get(key) || 0) + 1) };
+    }
+    return null;
+  }
+  async function readLoose(url, note) {
+    if (!RawSources.ruleFor(url)) throw new Error("this extension cannot download from " + (RawSources.hostOf(url) || "that address"));
+    const key = "translation:" + url + "#original";
+    // (a chapter the library has already, as its site has it: not asked for again)
+    const have = await (direct ? directAdapter : proxyAdapter).getTranslation(key).catch(() => null);
+    if (have && have.translated && (have.model === "original" || have.model === "images")) {
+      const comic = have.model === "images";
+      const n = pictures && (comic || /\u27e6image:\d+\u27e7/.test(have.translated)) ? ((await pictures.info(key).catch(() => null)) || { pages: 0 }).pages : 0;
+      const pages = [];
+      for (let i = 0; i < n; i++) pages.push(await pictures.page(key, i));
+      if (comic ? n && pages.every(Boolean) : true) return { text: comic ? "" : have.translated, pages: pages.every(Boolean) ? pages : [], comic };
+    }
+    await turn();
+    const read = await readChapter(await fetchChapter(url), url, (done, all) => note("pages " + done + " of " + all), note, linkAround(url));
+    if (read.urls) return { text: "", pages: await comicPictures(read, (urls) => getPictures(key, urls, read.page, note)), comic: true };
+    // (the pictures between a text chapter's paragraphs: the text goes on without them when they don't come)
+    const pages = read.illustrations && read.illustrations.length ? await getPictures(key, read.illustrations, read.page, note).catch((e) => { log("the chapter's pictures not fetched", url, e && e.message); return []; }) : [];
+    return { text: read.text, pages, comic: false };
+  }
+  async function linkChapter(raw) {
+    const url = linkOf(raw);
+    let job = loose.get(url);
+    if (!job) {
+      job = { finished: false, note: "", error: "", text: "", pages: [], comic: false, news: [] };
+      const tell = () => job.news.splice(0).forEach((f) => f());
+      loose.set(url, job);
+      for (const [u, j] of loose) if (loose.size > 4 && j.finished) loose.delete(u);
+      readLoose(url, (text) => { job.note = text; tell(); })
+        .then((r) => Object.assign(job, r), (e) => { job.error = String((e && e.message) || e); })
+        .finally(() => { job.finished = true; tell(); });
+    }
+    if (!job.finished) await new Promise((r) => { job.news.push(r); setTimeout(r, LOOSE_WAIT_MS); });
+    if (!job.finished) return { finished: false, note: job.note };
+    if (job.error) { loose.delete(url); return { finished: true, error: job.error }; }
+    return { finished: true, text: job.text, pictures: job.pages.length, comic: job.comic };
+  }
+  function linkPicture(raw, i) {
+    const job = loose.get(linkOf(raw));
+    const page = job && job.pages[Math.floor(Number(i))];
+    if (!page) throw new Error("the chapter's pictures are not here any more");
+    return { b64: ImageChapter.toB64(page.bytes), type: page.type };
+  }
+  // the book's cover, for that EPUB (asked for once, with no tab opened for it): { b64, type }
+  async function linkCover(raw) {
+    const res = await fetch(linkOf(raw), { credentials: "omit", ...(typeof AbortSignal !== "undefined" && AbortSignal.timeout ? { signal: AbortSignal.timeout(PICTURE_MS) } : {}) });
+    if (!res.ok) throw new Error(said(res));
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    const type = ImageChapter.kindOf(bytes);
+    if (!type || bytes.length > ImageChapter.MAX_PAGE_BYTES) throw new Error("not a picture");
+    return { b64: ImageChapter.toB64(bytes), type };
+  }
+
+  // A book the page's visit recorded (the site refused the request): what was typed over it, put in its record as typed (not translated)
+  async function keepEdits(id, edits) {
+    const got = await Promise.resolve(direct ? GlossaryServer.getNovel(id) : ext.runtime.sendMessage({ type: "novel:get", id }).then((r) => (r && r.novel) || null));
+    if (!got) return;
+    const next = { ...got };
+    if (edits.title) Object.assign(next, { title: edits.title, rawTitle: edits.title });
+    if (edits.author) Object.assign(next, { author: edits.author, authorRaw: edits.author });
+    if (edits.cover) next.cover = edits.cover;
+    if (typeof edits.synopsis === "string") next.synopsis = edits.synopsis;
+    await Promise.resolve(direct ? GlossaryServer.saveNovel(next) : ext.runtime.sendMessage({ type: "novel:save", info: next }));
   }
 
   // ---------- chapters that are pictures (image-chapter.js, docs/IMAGE-CHAPTERS.md) ----------
@@ -751,6 +1226,15 @@
   const partialPictures = new Map(); // chapter key -> { urls, pages (holes for the ones missing), at }
   async function savePictures(key, urls, meta, referer) {
     if (!pictures) throw new Error("pictures cannot be kept on this device");
+    const pages = await getPictures(key, urls, referer, (text) => report(key, "downloading", meta, undefined, undefined, text));
+    report(key, "downloading", meta, undefined, undefined, "keeping " + pages.length + " pictures");
+    const bundle = ImageChapter.packBundle({ key, title: meta.pageTitle }, pages);
+    const made = await pictures.put(key, bundle);
+    await keepWithinLimit(key);
+    return { count: made.pages };
+  }
+  // The pictures themselves, in memory: [{ bytes, type, w, h }]. onNote(text): how far it is.
+  async function getPictures(key, urls, referer, onNote) {
     const kept = partialPictures.get(key);
     const have = kept && Date.now() - kept.at < PARTIAL_MS && kept.urls.join("\n") === urls.join("\n") ? kept.pages : [];
     let total = have.reduce((n, p) => n + (p ? p.bytes.length : 0), 0);
@@ -771,7 +1255,7 @@
     let pages;
     const release = typeof Referer !== "undefined" ? await Referer.use(urls, referer || "").catch(() => () => {}) : () => {}; // (the page they are shown on, as a browser sends it)
     try {
-      pages = await ImageChapter.fetchPages(urls, fetchOne, { have, gap: PICTURE_GAP_MS, onProgress: (done, all) => report(key, "downloading", meta, undefined, undefined, "pictures " + done + " of " + all) });
+      pages = await ImageChapter.fetchPages(urls, fetchOne, { have, gap: PICTURE_GAP_MS, onProgress: (done, all) => onNote("pictures " + done + " of " + all) });
     } catch (e) {
       if (e && e.partial) {
         partialPictures.set(key, { urls, pages: e.partial, at: Date.now() });
@@ -784,12 +1268,16 @@
       release();
     }
     partialPictures.delete(key);
-    report(key, "downloading", meta, undefined, undefined, "keeping " + pages.length + " pictures");
-    const bundle = ImageChapter.packBundle({ key, title: meta.pageTitle }, pages);
-    const made = await pictures.put(key, bundle);
-    await keepWithinLimit(key);
-    return { count: made.pages };
+    return pages;
   }
+  // A comic's chapter as it was read (readChapter): get(its pictures' addresses). Not one of them came, from the list a page's script draws them from (read.again): the
+  // site may have them elsewhere now (another server, another list). Found again in the chapter's own tab, and fetched from there; a list that gives the same pictures is no help
+  const comicPictures = (read, get) => get(read.urls).catch(async (e) => {
+    if (!read.again || (e && e.partial && e.partial.some(Boolean))) throw e;
+    const found = await read.again();
+    if (found.urls.length && found.urls.join("\n") !== read.urls.join("\n")) return get(found.urls);
+    throw Object.assign(new Error(e.message + (found.urls.length ? "" : ". Opening the chapter did not find them elsewhere (" + found.why + "). If the site has changed, run Detect with AI on the book's page again")), { partial: e.partial });
+  });
 
   // A comic's chapter translated in its page (comic-host.js; the popup's Save to library): the site's pictures kept as the chapter's original and the pictures made as its
   // translation, the same entries the library page makes for a comic it translates: "<key>#original" (the stand-in, model "images") and the chapter's own key (its lines).
@@ -868,6 +1356,7 @@
     if (key.endsWith("#list")) return /^translation:https:\/\/wtr-lab\.com\/[a-z-]{2,8}\/novel\/\d+\/[^/?#]+/.test(key) ? refreshWtrList(key, meta) : refreshSourceList(key, meta);
     if (WTR_KEY.test(key)) return saveWtrSource(key, meta);
     const baseUrl = key.replace(/^translation:/, "").replace(/#original$/, "");
+    if (!meta.behind) hurry(key);
     if (!key.endsWith("#original") || inflight.has(key)) return;
     if (!RawSources.ruleFor(baseUrl)) throw new Error("this extension cannot download from " + (RawSources.hostOf(baseUrl) || "that address"));
     const store = direct ? directAdapter : proxyAdapter;
@@ -903,25 +1392,19 @@
       const missing = !!entry && entry.model === "images" && !!pictures && !(await pictures.has(key));
       if (!entry || meta.force || missing) {
         report(key, "queued", meta);
-        await turn();
+        await turn(0, meta.behind && key);
         report(key, "downloading", meta);
         const note = (text) => report(key, "downloading", meta, undefined, undefined, text);
-        const read = await readChapter(await fetchChapter(baseUrl), baseUrl, (done, all) => note("pages " + done + " of " + all), note);
+        const list = await listAround(baseUrl).catch(() => null); // (the chapter's place in the novel's list: its pages the list does not have)
+        const read = await readChapter(await fetchChapter(baseUrl), baseUrl, (done, all) => note("pages " + done + " of " + all), note, list);
         let made = { count: 0 };
-        if (read.urls) {
-          made = await savePictures(key, read.urls, meta, read.page).catch(async (e) => {
-            // not one of the pictures came, from the list a page's script draws them from (read.again): the site may have them elsewhere now (another server, another
-            // list). Found again in the chapter's own tab, and fetched from there; a list that gives the same pictures is no help
-            if (!read.again || (e && e.partial && e.partial.some(Boolean))) throw e;
-            const found = await read.again();
-            if (found.urls.length && found.urls.join("\n") !== read.urls.join("\n")) return savePictures(key, found.urls, meta, read.page);
-            throw Object.assign(new Error(e.message + (found.urls.length ? "" : ". Opening the chapter did not find them elsewhere (" + found.why + "). If the site has changed, run Detect with AI on the book's page again")), { partial: e.partial });
-          });
-        }
+        if (read.urls) made = await comicPictures(read, (urls) => savePictures(key, urls, meta, read.page));
         // a text chapter's pictures (a rule with illustrations): kept as a bundle under this key; the text is kept whether or not they come (the reader says which is missing)
         else if (read.illustrations && read.illustrations.length) made = (await savePictures(key, read.illustrations, meta, read.page).catch((e) => log("the chapter's pictures not kept", key, e && e.message))) || made;
         entry = { translated: read.urls ? made.count + " pictures" : read.text, suggestions: [], savedAt: Date.now(), model: read.urls ? "images" : "original", pageTitle: meta.pageTitle, novelName: meta.novelName, next: read.next || undefined };
         await store.setTranslation(key, entry);
+        // (a chapter the site's list skips, that this one's next link leads to: added to the list, so it is fetched too)
+        missingAfter(baseUrl, read.next, read.missing).catch((e) => log("a missing chapter not checked", baseUrl, e && e.message));
       }
       // a chapter asked for on behalf of a site novel: that novel's glossary applies to this site's chapters too (bound once)
       if (meta.translate && /^\d+$/.test(String(meta.wtrRawId || ""))) {
@@ -948,19 +1431,22 @@
   // The next chapter after the one at `url`, as a reader finds it: the link on the last page of that chapter.
   async function nextChapterOf(url) {
     if (textAddress(url)) return (await readChapter(await fetchChapter(url), url)).next; // (the site's data says where the next one is, if it does)
-    let res = await fetchSite(url, { credentials: "include" });
+    const own = RawSources.ruleFor(url);
+    if (own && own.ownTab && typeof own.readOwn === "function") return (await readChapter(await fetchChapter(url), url)).next; // (a rule that reads its chapters in a tab)
+    let res = await fetchChapterPage(url);
     let at = res.url || url;
     const rule = RawSources.ruleFor(at);
     if (!rule) throw new Error("this extension cannot read " + (RawSources.hostOf(at) || "that site"));
     let doc = null;
+    const firstAt = at; // (the chapter's first page: a rule's parts are found from it)
     for (let n = 0; n < MAX_PARTS; n++) {
       if (!res.ok) throw new Error(said(res));
       const html = RawSources.decode(new Uint8Array(await res.arrayBuffer()), res.headers && res.headers.get && res.headers.get("content-type"), rule);
       doc = new DOMParser().parseFromString(RawSources.stripScripts(html), "text/html");
-      const part = RawSources.nextPart(doc, at, rule);
+      const part = RawSources.nextPart(doc, at, rule, firstAt);
       if (!part || !RawSources.ruleFor(part)) break;
       await turn();
-      res = await fetchSite(part, { credentials: "include" });
+      res = await fetchChapterPage(part);
       at = res.url || part;
     }
     return doc ? RawSources.nextChapter(doc, at) : null;
@@ -973,6 +1459,8 @@
   // that answers "too many requests" (429, 503) is waited for (its Retry-After, else longer each time) and asked again.
   // A newest-first list is read from its last (oldest) page back, so what has been read at any moment is the start of the novel, numbered right.
   const MAX_TOC_PAGES = 150;
+  const LIST_GAP_MS = 500; // (between the starts of a chapter list's pages; chapters keep RAW_GAP_MS)
+  const LIST_AT_ONCE = 3;
   const LIST_SAVE_MS = 2500; // the list so far is saved this often while it is being read (in the background: the next page is not held up by it)
   const MAX_TOC_RETRIES = 5;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -986,23 +1474,44 @@
   // `progress({ done, total, count, partial(), wait })` is called after each page of a list that runs over several (`partial()`: the chapters so far;
   // `wait`: seconds the site asked to wait; `check`: the site's bot check is being passed in a tab). A failure in the middle carries what was read: error.partial (the chapters so far, as partial() gives them).
   // `halted()`: true once the person said to stop: no further page is asked for, and it ends as a failure ("stopped") that carries what was read.
-  async function readList(toc, chapterUrl, progress, halted) {
+  // have: the page at chapterUrl when it was just read ({ asked, url, html }: readLink's look at a book's page), so it is not fetched again
+  async function readList(toc, chapterUrl, progress, halted, have) {
+    if (typeof toc.rule.toc.readAll === "function") {
+      // a rule that reads the whole list itself (toc.readAll(address, { progress, halted }) -> [{ title, url }]): tied to the address it was asked with
+      const listed = (await toc.rule.toc.readAll(chapterUrl, { progress, halted })).map((c, i) => ({ num: i + 1, title: c.title, url: c.url }));
+      if (!listed.length) throw new Error("the chapter list is empty");
+      listed.tocUrl = String(chapterUrl).split("#")[0];
+      return listed;
+    }
     const decoded = async (res) => RawSources.decode(new Uint8Array(await res.arrayBuffer()), res.headers && res.headers.get && res.headers.get("content-type"), toc.rule);
     const asDoc = (html) => new DOMParser().parseFromString(RawSources.stripScripts(html), "text/html");
     // where the list is said to be (what the library ties it to the book by): its page, or for a list that is the site's data (/api/...: no page of the
     // book), the address it was asked for
     const listedAt = (url) => (toc.rule.toc.data ? chapterUrl : url);
-    let gap = toc.rule.toc.gap || RAW_GAP_MS; // grows when the site says it is being asked too fast, and stays so for the rest of the list
+    // The list's pages: LIST_AT_ONCE at a time, LIST_GAP_MS apart (a rule that sets its own gap: one at a time, that far apart). The gap grows when the site
+    // says it is being asked too fast, and stays so for the rest of the list.
+    let gap = toc.rule.toc.gap || LIST_GAP_MS;
+    const atOnce = toc.rule.toc.gap ? 1 : LIST_AT_ONCE;
+    // (the gap is between starts: a page waits for the one before it to begin, not to end; each takes its start time when it is asked for, so they start in
+    // the order they were asked for)
+    let nextStart = 0;
+    const pace = async () => {
+      const at = Math.max(Date.now(), nextStart);
+      nextStart = at + gap;
+      if (at > Date.now()) await sleep(at - Date.now());
+    };
     let status = { done: 0, total: 1, count: 0, partial: () => [] };
     const halt = () => { if (halted && halted()) throw new Error(STOPPED); };
     // (`post`: the list's address is asked as the site's own script asks it, a POST: the Madara theme's <book>/ajax/chapters/, rule toc.post)
     const fetchPage = async (u, post) => {
       for (let attempt = 0; ; attempt++) {
-        await turn(gap);
+        await pace();
+        await turn(1); // (after whatever else is being asked of the sites, with no pause of its own)
         halt();
-        const how = post ? { method: "POST", credentials: "include", headers: { "X-Requested-With": "XMLHttpRequest" } } : { credentials: "include" };
-        const res = await fetchSite(u, how, () => progress && progress({ ...status, check: true }));
-        if ((res.status !== 429 && res.status !== 503) || attempt >= MAX_TOC_RETRIES) return res;
+        const checking = () => progress && progress({ ...status, check: true });
+        const res = post ? await fetchSite(u, { method: "POST", credentials: "include", headers: { "X-Requested-With": "XMLHttpRequest" } }, checking)
+          : toc.rule.toc.data ? await fetchSite(u, { credentials: "include" }, checking) : await fetchPageOf(u, toc.rule.toc.shown, toc.rule.toc.look, checking);
+        if ((res.status !== 429 && res.status !== 503) || res.refusal || attempt >= MAX_TOC_RETRIES) return res; // (refusal: its check, not passed)
         const ms = Math.min(retryAfterMs(res) || 15000 * 2 ** attempt, 180000);
         gap = Math.min(Math.round(gap * 1.5), 10000);
         log("chapter list: the site asked to slow down", u, Math.round(ms / 1000) + "s");
@@ -1029,24 +1538,42 @@
     let tocUrl = toc.url;
     let first = null; // the list's first page, when the address turned out to be the list itself
     if (!tocUrl) {
-      const page = await fetchPage(chapterUrl);
-      if (!page.ok) throw new Error("the page answered " + said(page));
-      const pageHtml = await decoded(page); // (scripts are taken out of the document, but a list a script holds as data is read from the text)
+      const had = have && have.html && have.asked === chapterUrl ? have : null;
+      const page = had ? { url: had.url } : await fetchPage(chapterUrl);
+      if (!had && !page.ok) throw new Error("the page answered " + said(page));
+      const pageHtml = had ? had.html : await decoded(page); // (scripts are taken out of the document, but a list a script holds as data is read from the text)
       const pageDoc = asDoc(pageHtml);
       // (a book of one chapter, a picture a page: its own page is its list)
       const gallery = !!toc.rule.toc.gallery;
+      const listedHere = () => {
+        try {
+          return typeof toc.rule.toc.parse === "function" ? [] : RawSources.tocChapters(pageDoc, { rule: toc.rule, url: page.url || chapterUrl }, pageHtml);
+        } catch (e) {
+          return [];
+        }
+      };
       tocUrl = gallery ? null : RawSources.tocLinkOf(pageDoc, page.url || chapterUrl); // a chapter's own link to the list wins ...
+      // (not a link that is one of the chapters listed here: a book's page with its list in <ul class="toc">, where ".toc a" is the first chapter)
+      if (tocUrl) {
+        const own = listedHere(), to = RawSources.canonicalUrl(tocUrl);
+        if (own.length >= 3 && own.some((c) => c.url === tocUrl || c.url === to)) tocUrl = null;
+      }
+      // (the book's page that link leads to is not where its list is, when the rule says: weebcentral.com's /series/<id>/full-chapter-list)
+      if (tocUrl && typeof toc.rule.toc.url === "function") tocUrl = toc.rule.toc.url(tocUrl) || tocUrl;
       if (!tocUrl) {
         // ... and without one, the page may be the list itself (a book's own page): if the rule finds chapters on it, that is the list
-        let own = [];
-        try {
-          own = typeof toc.rule.toc.parse === "function" ? [] : RawSources.tocChapters(pageDoc, { rule: toc.rule, url: page.url || chapterUrl }, pageHtml);
-        } catch (e) {
-          own = [];
-        }
+        const own = listedHere();
         if (own.length < (gallery ? 1 : 3)) {
           const other = gallery ? null : await elsewhere(page.url || chapterUrl);
           if (other) return other;
+          // ... or the page names its book in a link the rule knows as a book's (the only one, or the one whose list has this chapter: others are books it recommends)
+          const books = gallery ? [] : RawSources.booksLinked(pageDoc, toc.rule, page.url || chapterUrl);
+          const mine = RawSources.canonicalUrl(page.url || chapterUrl);
+          for (const at of books.slice(0, 3)) {
+            const listed = await readList({ rule: toc.rule, url: at }, chapterUrl, progress, halted).catch((e) => { if (e && e.message === STOPPED) throw e; return null; });
+            if (listed && listed.length && (books.length === 1 || listed.some((c) => c.url === mine))) return listed;
+          }
+          if (isCheckPage(pageHtml)) throw new Error(CHECK_SAID + " (open the site once in this browser)");
           throw new Error(gallery ? "the book's page has no links to its pages" : "the chapter has no link to the chapter list"); // (a chapter page may have a link or two that look like entries; a list has more)
         }
         first = { doc: pageDoc, url: page.url || chapterUrl, html: pageHtml };
@@ -1061,6 +1588,7 @@
         listed.tocUrl = res.url || tocUrl;
         return listed;
       }
+      if (isCheckPage(html)) throw new Error(CHECK_SAID + " (open the site once in this browser)");
       first = { doc: asDoc(html), url: res.url || tocUrl, html };
     }
     const here = { rule: toc.rule, url: first.url };
@@ -1079,6 +1607,8 @@
       // In the site's order. A newest-first list leaves its first page out until the rest is in: it is the newest end, so without the pages between
       // it and the others the numbers would be wrong.
       const sofar = (all) => [...got.keys()].filter((k) => all || !newestFirst || k > 0).sort((x, y) => x - y).map((k) => got.get(k));
+      // (what is kept of a list that failed on the way. Followed one by one from the newest: its start is not known, so no chapter's number is)
+      const kept = () => (newestFirst && toc.rule.toc.chain ? [] : RawSources.tocJoin(sofar(false), here));
       const count = () => new Set([...got.values()].flat().map((c) => c.url)).size;
       status = { done: 1, total: more.length + 1, count: count(), partial: () => RawSources.tocJoin(sofar(false), here) };
       const note = async () => progress && (await progress(status));
@@ -1086,18 +1616,25 @@
       // A pagination bar often shows only a window of the pages (1 ... 10 of 22: wfwf528.com): the last page named is read, and its bar names the next window
       // (RawSources.tocMorePages); each page read on the way is kept like the others (the position of a page is its place in `more`, from 1).
       try {
-        if (toc.rule.toc.windowed) await RawSources.tocMorePages({ first: first.url, more, max: MAX_TOC_PAGES, read: async (u) => {
+        if (toc.rule.toc.windowed) await RawSources.tocMorePages({ first: first.url, more, max: MAX_TOC_PAGES, chain: !!toc.rule.toc.chain, read: async (u) => {
           const res = await fetchPage(u);
-          if (!res.ok) return null;
+          // (pages counted, with nothing on them that says how many there are: the first with no new chapter, or none at all, is past the end)
+          const pastEnd = () => { if (toc.rule.toc.counted) more.splice(more.indexOf(u), 1); return null; };
+          if (!res.ok) return res.status === 404 || res.status === 410 ? pastEnd() : null;
           const html = await decoded(res);
           const doc = asDoc(html);
-          got.set(more.indexOf(u) + 1, read(doc, res.url || u, html));
+          const links = read(doc, res.url || u, html);
+          if (toc.rule.toc.counted) {
+            const had = new Set([...got.values()].flat().map((c) => c.url));
+            if (!links.some((c) => !had.has(c.url))) return pastEnd();
+          }
+          got.set(more.indexOf(u) + 1, links);
           status = { ...status, total: more.length + 1, done: got.size, count: count() };
           await note();
           return RawSources.tocPageUrls(doc, { rule: toc.rule, url: res.url || u }, html);
         } });
       } catch (e) {
-        const part = RawSources.tocJoin(sofar(false), here);
+        const part = kept();
         if (part.length) {
           part.tocUrl = listedAt(first.url);
           e.partial = part;
@@ -1108,16 +1645,33 @@
       const order = more.map((u, i) => [i + 1, u]).filter(([at]) => !got.has(at));
       if (newestFirst) order.reverse(); // the oldest page first
       try {
-        for (const [at, u] of order) {
-          const res = await fetchPage(u);
-          if (!res.ok) throw new Error("list page " + u + " answered " + said(res));
-          const html = await decoded(res);
-          got.set(at, read(asDoc(html), res.url || u, html));
-          status = { ...status, done: got.size, count: count() };
-          await note();
+        let next = 0;
+        let failed = null;
+        const worker = async () => {
+          while (!failed && next < order.length) {
+            const [at, u] = order[next++];
+            try {
+              const res = await fetchPage(u);
+              if (!res.ok) throw new Error("list page " + u + " answered " + said(res));
+              const html = await decoded(res);
+              got.set(at, read(asDoc(html), res.url || u, html));
+              status = { ...status, done: got.size, count: count() };
+              await note();
+            } catch (e) {
+              failed = failed || e;
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.max(1, Math.min(atOnce, order.length)) }, worker));
+        if (failed) {
+          // what was read stops at the first page missing in reading order (a page read after it would leave a hole in the numbers)
+          const seq = order.map(([at]) => at);
+          const hole = seq.findIndex((at) => !got.has(at));
+          if (hole >= 0) for (const at of seq.slice(hole)) got.delete(at);
+          throw failed;
         }
       } catch (e) {
-        const part = RawSources.tocJoin(sofar(false), here);
+        const part = kept();
         if (part.length) {
           part.tocUrl = listedAt(first.url);
           e.partial = part;
@@ -1310,9 +1864,55 @@
     return (await readList(toc, String(url).split("#")[0])).map((c) => c.url);
   };
   self.__readChapterDry = async (url) => {
-    const read = await readChapter(await fetchChapter(url), url);
-    return { chars: (read.text || "").length, pictures: (read.urls || []).length, next: read.next || null };
+    const read = await readChapter(await fetchChapter(url), url, undefined, undefined, await listAround(url).catch(() => null));
+    return { chars: (read.text || "").length, pictures: (read.urls || []).length, next: read.next || null, missing: read.missing || null };
   };
+  // Calibrate's look, before a rule is saved: a list (its first two pages) and a chapter read with it the way Import to library will read them, in the extension's own
+  // requests; nothing is kept. -> { list: { count, first, last } (more: true, there are more pages) or { error }, chapter: { chars, pictures } or { error } } (each when it was asked for)
+  // whole: the list to its end (up to TRY_PAGES of its pages), and whether it has its chapters more than once
+  const TRY_PAGES = 60;
+  // first: that list's first chapter read too (another book of the site than the one the rule was made on)
+  async function tryRule({ spec, list, chapter, whole, first }) {
+    const v = UserRules.validate(spec, UserRules.baseFor(UserRules.cleanHost(spec && spec.host)));
+    if (!v.ok) throw new Error(v.errors.map((e) => e.message).join(" "));
+    const mine = (u) => u && RawSources.hostOf(u) === v.spec.host;
+    return UserRules.trying(v.spec, async () => {
+      const out = {};
+      if (mine(list)) {
+        let at = { done: 1, total: 1, count: 0 };
+        try {
+          const toc = RawSources.tocFor(list);
+          if (!toc) throw new Error("the rule has no chapter list");
+          const got = await readList(toc, String(list).split("#")[0], (s) => { at = s; }, () => at.done >= (whole ? TRY_PAGES : 2));
+          const once = whole || first ? RawSources.repeated(got) : null;
+          out.list = { count: got.length, first: got.length ? got[0].title : "", last: got.length ? got[got.length - 1].title : "", ...(once ? { once } : {}) };
+          if (!got.length) out.list = { error: "no chapters found" };
+          else if (first) chapter = got[0].url;
+        } catch (e) {
+          out.list = at.count && e && e.message === STOPPED ? { count: at.count, more: true } : { error: String((e && e.message) || e) };
+          if (first && out.list.more && typeof at.partial === "function") {
+            // (the lowest number of what was read: a site's newest are the ones it may keep locked)
+            const low = (c) => { const n = RawSources.numberOf(c.title); return n === null ? Infinity : n; };
+            const rows = at.partial().slice().sort((x, y) => low(x) - low(y));
+            if (rows.length) chapter = rows[0].url;
+          }
+        }
+      }
+      if (mine(chapter)) {
+        try {
+          const read = await readChapter(await fetchChapter(chapter), chapter);
+          out.chapter = { chars: (read.text || "").length, pictures: (read.urls || []).length };
+        } catch (e) {
+          out.chapter = { error: String((e && e.message) || e) };
+        }
+      }
+      return out;
+    });
+  }
+  self.__tryRule = tryRule;
+  self.__missingAfter = missingAfter; // (tests)
+  // What reads the sites, for another file of the extension loaded in this page (the whole of a book as one file): the list, a chapter, a page or picture of a site
+  self.ReaderEngine = { readList, readChapter, fetchChapter, fetchSite, turn, said, log, listAround, listContext };
   // A source's chapter list read once, the way the library's "Refresh chapters" reads it, and kept as the novel's list (the editions of your novels: LibraryHost.readList).
   const readSourceList = (url) => refreshSourceList("translation:" + url + "#list", {});
 
@@ -1364,6 +1964,18 @@
       answerPictures(String(msg.op || ""), Array.isArray(msg.args) ? msg.args : []).then((result) => sendResponse({ result }), (e) => sendResponse({ error: String((e && e.message) || e) }));
       return true; // answered later
     }
+    // the library site's Import › From a link (site-bridge.js): read a book's link, or keep it
+    if (msg.target === "import") {
+      const ownPage = !sender.tab || (typeof sender.url === "string" && sender.url.startsWith(ext.runtime.getURL("")));
+      if (typeof LibraryHost === "undefined" || (!ownPage && !LibraryHost.fromSite(sender))) { sendResponse({ error: "not the library's site" }); return; }
+      const edits = msg.edits && typeof msg.edits === "object" ? msg.edits : null;
+      const job = msg.op === "read" ? readLink(msg.url) : msg.op === "list" ? Promise.resolve().then(() => linkList(msg.url, msg.since))
+        : msg.op === "add" ? addLink(msg.url, String(msg.title || "").slice(0, 300), edits)
+        : msg.op === "chapter" ? linkChapter(msg.url) : msg.op === "picture" ? Promise.resolve().then(() => linkPicture(msg.url, msg.since)) : msg.op === "cover" ? linkCover(msg.url)
+        : Promise.reject(new Error("not something Import does"));
+      job.then((result) => sendResponse({ result }), (e) => sendResponse({ error: String((e && e.message) || e) }));
+      return true; // answered later
+    }
     if (msg.type === "p2p:log") return void sendResponse(recent.slice());
     if (msg.type === "p2p:status") {
       sendResponse(core.status());
@@ -1375,6 +1987,10 @@
     }
     if (msg.target === "p2p-host" && msg.type === "watch:fetch") {
       fetchFound(msg.items, msg.watch || {}, msg.opts || {}).then((r) => sendResponse(r), (e) => sendResponse({ error: String((e && e.message) || e) }));
+      return true; // answered later
+    }
+    if (msg.target === "p2p-host" && msg.type === "rule:try") {
+      tryRule(msg).then((result) => sendResponse({ result }), (e) => sendResponse({ error: String((e && e.message) || e) }));
       return true; // answered later
     }
     // The popup's Refresh details: fetch a chapter's text, its notes or a novel's details.

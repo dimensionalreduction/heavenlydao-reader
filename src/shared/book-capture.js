@@ -18,7 +18,8 @@
   // The meta tags of a page as { "og:novel:author": "..." }.
   function metas(doc) {
     const out = {};
-    for (const m of doc.querySelectorAll('meta[property^="og:"]')) out[m.getAttribute("property")] = String(m.getAttribute("content") || "").trim();
+    // (og:… and book:…, the Open Graph book's author: book:author)
+    for (const sel of ['meta[property^="og:"]', 'meta[property^="book:"]']) for (const m of doc.querySelectorAll(sel)) out[m.getAttribute("property")] = String(m.getAttribute("content") || "").trim();
     return out;
   }
 
@@ -101,7 +102,11 @@
       try {
         walk(JSON.parse(b));
       } catch (e) {
-        // not JSON
+        try {
+          walk(JSON.parse(b.replace(/[\u0000-\u001f]+/g, " "))); // (a line break left raw inside a string: oop.tw's description)
+        } catch (e2) {
+          // not JSON
+        }
       }
     }
     const nameOf = (v) => (Array.isArray(v) ? v.map(nameOf).filter(Boolean).join(", ") : v && typeof v === "object" ? String(v.name || "") : String(v || "")).replace(/\s+/g, " ").trim();
@@ -225,11 +230,34 @@
       return "";
     }
   }
-  const authorOf = (doc, sel) => firstText(doc, sel).replace(/^\s*(作者|author|by)\s*[:：]?\s*/i, "");
+  const authorOf = (doc, sel) => firstText(doc, sel).replace(/^\s*(?:作者|作家|著者|작가|(?:authors?|author\(s\)|writers?|written by|by)(?=[\s:：]))\s*[:：]?\s*/i, ""); // (a word before the name, not the start of one: Byakuya)
+  // The synopsis, a line for each of its paragraphs. What is not part of it is left out: its heading ("Synopsis", "<the book's name> summary:"), a button in it
+  // ("Show more") and words only a screen reader says; when there is nothing else, all of it.
   function descriptionOf(doc, sel) {
+    const linesIn = (e, all) => {
+      let out = "";
+      const walk = (n) => {
+        for (const c of n.childNodes) {
+          if (c.nodeType === 3) out += c.textContent;
+          if (c.nodeType !== 1) continue;
+          const tag = String(c.tagName).toUpperCase();
+          if (/^(?:SCRIPT|STYLE|TEMPLATE|NOSCRIPT)$/.test(tag)) continue;
+          if (!all && (/^(?:H[1-6]|BUTTON)$/.test(tag) || /(?:^|\s)(?:sr-only|visually-hidden|screen-reader-text)(?:\s|$)/i.test((c.getAttribute && c.getAttribute("class")) || ""))) continue;
+          const block = /^(?:P|DIV|LI|UL|OL|BR|HR|H[1-6]|SECTION|ARTICLE|BLOCKQUOTE|DL|DT|DD|TABLE|TR)$/.test(tag);
+          if (block) out += "\n";
+          walk(c);
+          if (block) out += "\n";
+        }
+      };
+      if (e.childNodes) walk(e);
+      else out = String(e.textContent || "");
+      return out.split(/\n+/).map(clean).filter(Boolean);
+    };
     try {
       const e = sel && doc.querySelector(sel);
-      return e ? String(e.textContent || "").split(/\n+/).map(clean).filter(Boolean) : [];
+      if (!e) return [];
+      const lines = linesIn(e, false);
+      return lines.length ? lines : linesIn(e, true);
     } catch (err) {
       return [];
     }
@@ -274,7 +302,7 @@
   // A book's page read through its site's rule (`rule`: { book, selector, fallback }); null if the page is a chapter, or says too little to be a book.
   // `fallback`: the site's built-in book selectors, when `book` has the person's own on top of them: a selector of theirs that finds nothing on this page
   // (it was picked on another book's page, where the author was the third line and not the second) gives way to the built-in one for that field.
-  // opts.asBook: the person said this is a book's page (Import to library, Refresh details): a chapter-text selector that also finds something here does not make it a
+  // opts.titleOnly: the person is importing this page: its title is enough. opts.asBook: the person said this is a book's page (Import to library, Refresh details): a chapter-text selector that also finds something here does not make it a
   // chapter (generic ones, ".entry-content", match a third of the sites' book pages: docs/ADD-BOOK.md)
   function readBookByRule(doc, href, rule, opts = {}) {
     if (!rule || !rule.book) return null;
@@ -291,7 +319,8 @@
     };
     const astro = b.astro && b.astro.component ? fromAstro(doc, b.astro) : null; // (the page's own data, when the rule says where: it is believed first)
     // (no title from the rule on a page the person said is a book's: its h1, as the page's title carries it, headingTitle)
-    const title = (astro && astro.title) || read("title", (sel, from) => firstText(doc, sel, from.titleDrop)) || (opts.asBook ? headingTitle(doc) : "");
+    const named = (astro && astro.title) || read("title", (sel, from) => firstText(doc, sel, from.titleDrop));
+    const title = named || (opts.asBook ? headingTitle(doc) : "");
     const author = (astro && astro.author) || read("author", (sel) => authorOf(doc, sel));
     // (a "synopsis" that holds the title is the box of all the book's details, its tags and their counts with it: nhentai.net's #info, saved by an earlier Detect)
     const holdsTitle = (sel, from) => {
@@ -311,7 +340,7 @@
       if (said.length >= 30) description = paragraphs(said);
     }
     const cover = (astro && astro.cover) || read("cover", (sel) => coverOf(doc, sel, href));
-    if (!title || !(author || cover || description.length)) return null;
+    if (!title || !(opts.titleOnly || author || cover || description.length)) return null;
     const genres = astro && astro.genres.length ? astro.genres : read("genre", (sel) => genresOf(doc, sel));
     const url = new URL(href);
     const host = url.hostname.replace(/^www\./, "");
@@ -325,7 +354,24 @@
       category: genres.slice(0, 8).join(" / "),
       status: (astro && astro.status) || "",
       cover,
-      listUrl: href.split("#")[0] // the book's page is usually its list too; the extension finds the list from it with the site's rule
+      listUrl: href.split("#")[0], // the book's page is usually its list too; the extension finds the list from it with the site's rule
+      ...(named ? {} : { guessed: true })
+    };
+  }
+
+  // Any page the person imports as a book, when nothing in it says so (no metadata, no rule): what it is called, by its heading or its own title, with the picture
+  // and the description it has for other sites. null: a page with no title at all
+  function pageBook(doc, href) {
+    const m = metas(doc);
+    const h1 = doc.querySelector("h1");
+    const title = (clean(m["og:novel:book_name"]) || headingTitle(doc) || clean(m["og:title"]) || clean(doc.title) || clean(h1 && h1.textContent)).slice(0, 200);
+    if (!title) return null;
+    let cover = "";
+    try { cover = m["og:image"] ? new URL(m["og:image"], href).href : ""; } catch (e) { /* no picture */ }
+    const url = href.split("#")[0];
+    return {
+      id: bookIdOf(href), source: new URL(href).hostname.replace(/^www\./, ""), url, rawTitle: title, authorRaw: clean(m["og:novel:author"] || m["book:author"] || ""),
+      synopsis: paragraphs(m["og:description"] || ((doc.querySelector('meta[name="description"]') || { getAttribute: () => "" }).getAttribute("content"))), category: "", status: "", cover: /^https:/.test(cover) ? cover : "", listUrl: url, guessed: true
     };
   }
 
@@ -352,8 +398,8 @@
     };
   }
 
-  if (isNode) module.exports = { standardBook, headingTitle, readBook, readBookByRule, fillGaps, toNovelInfo, textsOf, statusOf, bookIdOf };
-  else if (typeof window !== "undefined") window.BookCapture = { standardBook, headingTitle, readBook, readBookByRule, fillGaps, toNovelInfo, textsOf, bookIdOf }; // (the extension's own pages use these: the rules page, the popup (a book's record id), and the sync page when a book's details are read again)
+  if (isNode) module.exports = { standardBook, headingTitle, readBook, readBookByRule, pageBook, fillGaps, toNovelInfo, textsOf, statusOf, bookIdOf };
+  else if (typeof window !== "undefined") window.BookCapture = { standardBook, headingTitle, readBook, readBookByRule, pageBook, fillGaps, toNovelInfo, textsOf, bookIdOf }; // (the extension's own pages use these: the rules page, the popup (a book's record id), and the sync page when a book's details are read again)
   if (typeof document === "undefined" || typeof location === "undefined") return; // loaded by a test, not injected into a page
   if (!/^https?:$/.test(location.protocol)) return; // an extension page that loaded this only for the functions above: nothing to record here
 
@@ -365,12 +411,13 @@
     let mine = null;
     if (typeof UserRules !== "undefined") {
       const saved = (await ext.storage.local.get(UserRules.KEY).catch(() => ({})))[UserRules.KEY];
-      mine = UserRules.bookTable(saved || {})[host] || null;
+      mine = UserRules.bookAt(saved || {}, location.href);
     }
     const rule = builtin || mine ? { selector: (mine && mine.selector) || (builtin && builtin.selector), book: { ...((builtin && builtin.book) || {}), ...((mine && mine.book) || {}) }, fallback: (builtin && builtin.book) || null } : null;
     // a page with the standard metadata, completed (and corrected) through the selectors; or a page read through the selectors alone
-    const book = fillGaps(readBook(document, location.href), document, location.href, builtin && builtin.book, mine && mine.book) || readBookByRule(document, location.href, rule, { asBook: true });
-    if (!book) return { saved: false, reason: "Too little was read from this page: a title, and an author, a cover or a synopsis" };
+    const book = fillGaps(readBook(document, location.href), document, location.href, builtin && builtin.book, mine && mine.book) || readBookByRule(document, location.href, rule, { asBook: true, titleOnly: added })
+      || (added ? pageBook(document, location.href) : null); // (a Refresh details visit asks for more than a title: what the library has is not replaced by a check page's)
+    if (!book) return { saved: false, reason: added ? "This page has no title" : "Too little was read from this page: a title, and an author, a cover or a synopsis" };
     const texts = textsOf(book);
     const ok = (r) => r && Array.isArray(r.texts) && r.texts.length === texts.length;
     // Gemini says what a title means; a build without it answers nothing, and the batch translator (Google) does it instead

@@ -5,7 +5,7 @@
 //   has(url)            whether the browser has given it (sites the extension always reads, and a browser with no such question, say yes)
 //   guard(url)          has(), or the need is noted (for the popup) and an error thrown that says what to do
 //   fetch(url, opts)    guard(url), then fetch
-//   pending()           the sites something asked for that are not allowed yet: [{ host, pattern, at }]
+//   pending()           the sites something asked for in the last day and a half that are not allowed yet: [{ host, pattern, at }]
 //   covered(origins, match)  whether one of the granted origins (permissions.getAll) covers a content script's match pattern
 //   request(patterns)   asks the browser (only from a click: the popup, the access page); the answer is whether it was given
 //   forget(patterns)    drops the notes of sites that are allowed now
@@ -18,6 +18,7 @@
   const ALWAYS = /^(generativelanguage|translate)\.googleapis\.com$|(^|\.)heavenlydao\.com$|^p2p-library\.pages\.dev$|^localhost$|^127\.0\.0\.1$/;
   const KNOWN_MS = 30 * 1000; // an answer "yes" is kept this long (the questions come in bursts)
   const NOTE_MS = 60 * 1000; // a site's need is written to storage at most this often
+  const KEEP_MS = 36 * 60 * 60 * 1000; // a need nothing has noted again for this long is over: its novel is gone, or it was one look (a watch once a day notes its own again)
 
   const extOf = () => (typeof browser !== "undefined" && browser.runtime ? browser : typeof chrome !== "undefined" && chrome.runtime ? chrome : null);
 
@@ -89,6 +90,7 @@
     const got = (await ext.storage.local.get(KEY).catch(() => ({})))[KEY] || {};
     const out = [];
     for (const [host, at] of Object.entries(got)) {
+      if (!(Date.now() - at < KEEP_MS)) continue;
       if (ext.permissions && (await ask(ext, "https://" + host + "/*"))) continue;
       out.push({ host, pattern: "https://*." + host + "/*", at });
     }

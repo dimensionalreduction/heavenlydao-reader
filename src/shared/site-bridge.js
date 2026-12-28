@@ -11,6 +11,15 @@
 // "lib" is a call to your library ({ id, op, args } -> { id, result | error }): the library tab in the same browser reads and changes the
 // library the extension keeps, the way the popup does.
 // "fish" ({ id, op: "speak" | "credit", text, voice, model, key } -> { id, audio, type | credit | error, needsAccess }): Listen with a Fish Audio key (fish-speech.js).
+// "imp" ({ id, op: "ping" | "read" | "list" | "add" | "calibrate" | "detect" | "allow" | "rule" | "offer" | "take" | "back" | "chapter" | "picture" | "cover", url, title, host, since, edits, rule } -> { id, result | error }): Import › From a link
+// (list: how far the chapter list read reads; edits: { title, author, cover, synopsis } typed over the page's). ping is answered here
+// (an older extension answers nothing: the page says to update it); read and add are the engine's
+// (p2p-host.js readLink, addLink); calibrate and detect open the link's page in a tab and start there (import-open.js); allow brings up the Allow card for a site;
+// rule, offer, take and back are a share link's calibration (import-open.js rule; ping says `rules` when they are here).
+// chapter, picture and cover are the engine's too (linkChapter): a chapter for an EPUB alone, kept nowhere (since: the picture's number; ping says `epub`).
+// (read: what the popup read from the page itself, importSeen, stands in for a book page that refused the engine's request.)
+// "imports" (page -> extension only): this site has a window for the popup's Import to library (#/import/page/<address>), noted as importSite (popup.js).
+// This script -> page, unasked: "rules" (the extension's site rules changed: one was saved by Calibrate or Detect) and "allowed" ({ declined }: the Allow card was answered).
 // "access" (page -> extension only): { keys, token }, the keys this page keeps for translation profiles and the playground's sign-in for this extension, so
 // that the chapters a watch fetches are translated with the novel's profile while no page is open (profile-translate.js).
 (function () {
@@ -32,6 +41,7 @@
     if (d.done) {
       if (Array.isArray(d.declined) && d.declined.length) Promise.resolve(ext.runtime.sendMessage({ type: "access:muted", hosts: d.declined })).catch(() => {});
       closeCard();
+      post("allowed", { declined: Array.isArray(d.declined) ? d.declined.filter((h) => typeof h === "string").slice(0, 5) : [] });
     }
   });
   ext.runtime.onMessage.addListener((msg, sender) => {
@@ -47,6 +57,8 @@
     card.style.cssText = "position:fixed;left:50%;transform:translateX(-50%);bottom:max(12px,env(safe-area-inset-bottom));width:min(420px,calc(100vw - 16px));height:150px;border:0;border-radius:16px;box-shadow:0 10px 36px rgba(0,0,0,.4);z-index:2147483647;color-scheme:light dark;background:transparent;";
     document.documentElement.append(card);
   });
+  // a site rule saved (Calibrate, Detect with AI, the rules page): Import › From a link reads its link again
+  if (ext.storage && ext.storage.onChanged) ext.storage.onChanged.addListener((changes, area) => { if (area === "local" && changes.userRules) post("rules"); });
   // the page is up: if something is waiting to be allowed, the card is offered here
   Promise.resolve(ext.runtime.sendMessage({ type: "access:check" })).catch(() => {});
 
@@ -63,6 +75,16 @@
       post("close");
     });
     post("connected");
+  }
+
+  // Import to library from the popup: the page was open in front of the person, so what it said is used when the engine's own request for it was refused, or has the
+  // page's heading only
+  async function withSeen(r) {
+    const book = r && r.result, had = (book && book.book) || {};
+    if (!book || (book.book && !had.guessed) || book.needsAccess || book.wtr) return r;
+    const { importSeen: seen } = await ext.storage.local.get("importSeen");
+    if (!seen || seen.url !== book.url || !seen.title || Date.now() - seen.at > 30 * 60 * 1000) return r;
+    return { ...r, result: { ...book, book: { ...had, title: seen.title, author: seen.author || had.author || "", cover: seen.cover || had.cover || "", synopsis: had.synopsis || String(seen.synopsis || "").slice(0, 3000), seen: true }, bookError: "" } };
   }
 
   window.addEventListener("message", (ev) => {
@@ -100,6 +122,30 @@
       );
     } else if (d.type === "access" && d.data && typeof d.data === "object") {
       Promise.resolve(ext.runtime.sendMessage({ type: "profile:access", keys: d.data.keys, token: d.data.token, rules: d.data.rules, comicPrompts: d.data.comicPrompts })).catch(() => {});
+    } else if (d.type === "imports") {
+      Promise.resolve(ext.storage.local.set({ importSite: location.origin + (location.pathname || "/") })).catch(() => {});
+    } else if (d.type === "imp" && d.data && d.data.id != null && d.data.op === "ping") {
+      post("imp", { id: d.data.id, result: { ok: true, rules: true, epub: true } });
+    } else if (d.type === "imp" && d.data && d.data.id != null && /^(read|list|add|calibrate|detect|allow|rule|offer|take|back|chapter|picture|cover)$/.test(String(d.data.op))) {
+      const { id, op, url, title, host, since } = d.data;
+      const typed = d.data.edits && typeof d.data.edits === "object" ? d.data.edits : null;
+      const edits = typed ? Object.fromEntries(["title", "author", "cover", "synopsis"].filter((k) => typeof typed[k] === "string").map((k) => [k, typed[k].slice(0, k === "synopsis" ? 5000 : 500)])) : null;
+      const ask = async () => {
+        if (op === "allow") return ext.runtime.sendMessage({ type: "access:ask", host: String(host || "") });
+        if (op === "calibrate" || op === "detect") return ext.runtime.sendMessage({ type: "import:open", what: op, url: String(url || "") });
+        if (op === "rule" || op === "offer" || op === "take" || op === "back") return ext.runtime.sendMessage({ type: "import:rule", what: op, url: String(url || ""), rule: String(d.data.rule || "").slice(0, 60000) });
+        // (Chrome: the offscreen page the engine runs in. Just made, it is there before it listens, and the message reaches nobody: no answer at all. Sent again then, for 10 s)
+        for (let n = 0; ; n++) {
+          await Promise.resolve(ext.runtime.sendMessage({ type: "lib:wake" })).catch(() => {});
+          const r = await ext.runtime.sendMessage({ target: "import", op, url: String(url || ""), title: String(title || ""), since: Number(since) || 0, edits });
+          if (r != null || n >= 20) return op === "read" ? withSeen(r) : r;
+          await new Promise((res) => setTimeout(res, 500));
+        }
+      };
+      ask().then(
+        (r) => post("imp", r && "result" in r ? { id, result: r.result, error: r.error } : { id, result: r || null, error: r ? r.error : "the extension did not answer" }),
+        (e) => post("imp", { id, error: String((e && e.message) || e) })
+      );
     } else if (d.type === "img" && d.data && typeof d.data.op === "string") {
       // A chapter's pictures, kept by the extension (p2p-host.js): { id, op: "info" | "page", args: [chapter key, page] } -> { id, result | error }.
       const { id, op, args } = d.data;

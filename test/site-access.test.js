@@ -39,6 +39,11 @@ function browserWith(granted, { storage = true, permissions = true, background =
 
   // ---- the popup lists what is not allowed yet, and forgets what is ----
   assert.deepStrictEqual((await SA.pending(ext)).map((p) => p.host), ["twkan.com"]);
+  // a need nothing has asked for again in a day and a half is over (the novel was taken out, or it was one look): no card and no "!" for it for good
+  ext.store[SA.KEY]["old-novels.test"] = Date.now() - 37 * 3600 * 1000;
+  ext.store[SA.KEY]["daily-watch.test"] = Date.now() - 25 * 3600 * 1000;
+  assert.deepStrictEqual((await SA.pending(ext)).map((p) => p.host), ["twkan.com", "daily-watch.test"], "an old need is not asked for; a daily watch's still is");
+  delete ext.store[SA.KEY]["daily-watch.test"];
   // a grant of the site's own address (as the dev build and the site's manifest entry give) is as good as one for the whole site
   const own = browserWith(["https://wtr-lab.com/*"]);
   assert.strictEqual(await SA.has("https://wtr-lab.com/api/reader/get", own), true, "https://host/* covers the host itself");

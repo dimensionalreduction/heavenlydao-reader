@@ -111,4 +111,38 @@ assert.strictEqual(B.fillGaps(null, doc2({}), tw, {}, {}), null, "no book, nothi
 const synopsisFilled = B.fillGaps(B.readBook(page({ ...metas, "og:description": "" }), tw), doc2({ ".intro": el("First line.\nSecond line.") }), tw, { description: ".intro" }, null);
 assert.deepStrictEqual(synopsisFilled.synopsis, ["First line.", "Second line."], "a missing synopsis is read from the page too");
 
+// oop.tw's page: its JSON-LD Book has a line break left raw inside a string (not JSON as it is), and its author is also in Open Graph's book:author
+const metaDoc = (blocks, tags) => ({
+  querySelectorAll: (sel) => (sel === 'script[type="application/ld+json"]' ? blocks.map((t) => ({ textContent: t }))
+    : /^meta\[property\^="(og|book):"\]$/.test(sel) ? Object.entries(tags).filter(([k]) => k.startsWith(sel.match(/"(\w+):"/)[1] + ":")).map(([k, v]) => ({ getAttribute: (n) => (n === "property" ? k : v) })) : [])
+});
+const rawBreak = '{ "@context": "https://schema.org", "@type": "Book", "name": "名義", "author": { "@type": "Person", "name": "七重夢境" }, "description": "棋盤！\n" }';
+assert.strictEqual(B.standardBook(metaDoc([rawBreak], {})).author, "七重夢境", "a raw line break in a JSON-LD string");
+assert.strictEqual(B.standardBook(metaDoc([], { "og:type": "book", "og:title": "名義", "book:author": "七重夢境" })).author, "七重夢境", "og:type book with book:author");
+
+// ---- a page the person imports: its title is enough ----
+assert.strictEqual(B.readBookByRule(ruled({ ".info h1": el("Only a title") }), "https://www.example.org/x", rule, { asBook: true, titleOnly: true }).rawTitle, "Only a title");
+const anyPage = (title, h1, tags = {}, description = "") => ({
+  title, querySelector: (s) => (s === "h1" && h1 ? el(h1, { tag: "h1" }) : s === 'meta[name="description"]' && description ? { getAttribute: () => description } : null),
+  querySelectorAll: (s) => (s === "h1" ? (h1 ? [el(h1, { tag: "h1" })] : []) : metaDoc([], tags).querySelectorAll(s))
+});
+const bare = B.pageBook(anyPage("The Bare Tower | Some Site", "The Bare Tower"), "https://www.example.org/b/9#top");
+assert.deepStrictEqual([bare.rawTitle, bare.authorRaw, bare.cover, bare.synopsis.length, bare.url, bare.id, bare.guessed], ["The Bare Tower", "", "", 0, "https://www.example.org/b/9", "example.org/b/9", true]);
+const tagged = B.pageBook(anyPage("Read online", "", { "og:title": "A Named Page", "og:image": "/c.jpg" }, "What it is about."), "https://example.org/b/9");
+assert.deepStrictEqual([tagged.rawTitle, tagged.cover, tagged.synopsis], ["A Named Page", "https://example.org/c.jpg", ["What it is about."]]);
+assert.strictEqual(B.pageBook(anyPage("Just the title", ""), "https://example.org/b/9").rawTitle, "Just the title");
+assert.strictEqual(B.pageBook(anyPage("", ""), "https://example.org/b/9"), null, "no title at all");
+
+// ---- a synopsis and an author's line as the page shows them ----
+const txt = (t) => ({ nodeType: 3, textContent: t });
+const node = (tagName, cls, ...kids) => { const childNodes = kids.map((k) => (typeof k === "string" ? txt(k) : k)); return { nodeType: 1, tagName, childNodes, textContent: childNodes.map((c) => c.textContent).join(""), getAttribute: (n) => (n === "class" ? cls : null) }; };
+const filled = (over) => B.fillGaps(B.readBook(page({ ...metas, ...over }), href), docWith, href, null, { author: ".au", description: ".said" });
+let docWith = null;
+const shows = (author, said) => { docWith = { querySelector: (s) => (s === ".au" ? { textContent: author } : s === ".said" ? said : null), querySelectorAll: () => [] }; return filled({}); };
+const two = shows("Author(s) : Popuri Yoshikita, Yuu Fujiwara", node("DIV", "", node("H2", "", "Another World summary:"), "After my father passed away.", node("P", "", "The house came too."), node("SPAN", "sr-only", "Synopsis"), node("BUTTON", "", "Show more")));
+assert.deepStrictEqual([two.authorRaw, two.synopsis], ["Popuri Yoshikita, Yuu Fujiwara", ["After my father passed away.", "The house came too."]], "the label is not the author's; a line for each paragraph, without the heading and the button (manganato.gg)");
+assert.strictEqual(shows("Byakuya", node("DIV", "", "x")).authorRaw, "Byakuya", "a name that begins with a label's letters is whole");
+assert.strictEqual(shows("by Lord NULL XI", node("DIV", "", "x")).authorRaw, "Lord NULL XI");
+assert.deepStrictEqual(shows("x", node("DIV", "", node("H3", "", "Only a heading here"))).synopsis, ["Only a heading here"], "when there is nothing else, all of it");
+
 console.log("OK — book-capture checks passed");

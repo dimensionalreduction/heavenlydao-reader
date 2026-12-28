@@ -107,11 +107,15 @@
 
   // The person's rule for this site gets the part of the book's page they picked: { host, book: { cover: "..." } }, on top of the built-in rule (anything
   // else stays the built-in one's). The note that this book was recorded is taken back, so the recording is done again with the new selector.
+  // (a site with more than one kind of book: the part of its rule this page is in, user-rules.js partAt)
+  const partHere = (spec) => (spec.sections || []).find((s) => (s.under || []).some((f) => location.pathname.startsWith(f))) || spec;
   async function saveBookSelector(field, selector) {
     const host = currentHostname();
     const saved = (await ext.storage.local.get("userRules")).userRules || {};
     const entry = saved[host] || { spec: { host }, enabled: true };
-    entry.spec = { ...entry.spec, host, book: { ...((entry.spec && entry.spec.book) || {}), [field]: selector } };
+    entry.spec = { ...entry.spec, host };
+    const part = partHere(entry.spec);
+    part.book = { ...(part.book || {}), [field]: selector };
     entry.enabled = true;
     entry.updatedAt = Date.now();
     saved[host] = entry;
@@ -129,10 +133,11 @@
     const selector = link ? computeSelector(link.parentElement || link).replace(/:nth-of-type\(\d+\)$/, "") + " > a" : computeSelector(el) + " a";
     const saved = (await ext.storage.local.get("userRules")).userRules || {};
     const entry = saved[host] || { spec: { host }, enabled: true };
-    const toc = { ...((entry.spec && entry.spec.toc) || {}), list: selector };
+    entry.spec = { ...entry.spec, host };
+    const part = partHere(entry.spec);
+    const toc = (part.toc = { ...(part.toc || {}), list: selector });
     delete toc.boxes;
     delete toc.pick;
-    entry.spec = { ...entry.spec, host, toc };
     entry.enabled = true;
     entry.updatedAt = Date.now();
     saved[host] = entry;

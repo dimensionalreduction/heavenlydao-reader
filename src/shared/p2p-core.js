@@ -491,6 +491,7 @@
         // arriving like any other; a failure is reported back so the tab can show why nothing came.
         Promise.resolve()
           .then(() => opts.onRawRequest(msg.k, { novelName: String(msg.n || "").slice(0, 300), pageTitle: String(msg.p || "").slice(0, 300), translate: !!msg.tr, source: String(msg.s || "").slice(0, 100), ahead: Math.max(0, Math.min(10, Number(msg.a) || 0)), findNext: !!msg.f, force: !!msg.x, retranslate: !!msg.rt, wtrRawId: /^\d{1,12}$/.test(String(msg.w || "")) ? String(msg.w) : "",
+            behind: !!msg.b, // one of a long list: anything else asked for goes before it
             // lang: the language to translate it into (a code), when it is not the one the library says
             lang: /^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(String(msg.l || "")) ? String(msg.l) : "",
             // notes: how many chapters from this one (it, and the ones asked for ahead of it) get Gemini's notes on terms; none said: the library-wide switch decides
@@ -790,7 +791,7 @@
           if (rawAsks.size > 200) rawAsks.delete(rawAsks.keys().next().value);
         }
         for (const p of memberPeers()) {
-          p.send({ t: "raw", k: key, n: meta.novelName || "", p: meta.pageTitle || "", tr: !!meta.translate, s: meta.source || "", a: meta.ahead || 0, f: !!meta.findNext, x: !!meta.force, rt: !!meta.retranslate, w: meta.wtrRawId || "", ...(meta.lang ? { l: String(meta.lang) } : {}), ...(Number.isFinite(meta.notes) ? { nt: meta.notes } : {}), ...(meta.custom ? { cp: { p: String(meta.custom.prompt || ""), n: !!meta.custom.notes, g: meta.custom.glossary !== false, e: !!meta.custom.replace } } : {}) });
+          p.send({ t: "raw", k: key, n: meta.novelName || "", p: meta.pageTitle || "", tr: !!meta.translate, s: meta.source || "", a: meta.ahead || 0, f: !!meta.findNext, x: !!meta.force, rt: !!meta.retranslate, w: meta.wtrRawId || "", ...(meta.behind ? { b: 1 } : {}), ...(meta.lang ? { l: String(meta.lang) } : {}), ...(Number.isFinite(meta.notes) ? { nt: meta.notes } : {}), ...(meta.custom ? { cp: { p: String(meta.custom.prompt || ""), n: !!meta.custom.notes, g: meta.custom.glossary !== false, e: !!meta.custom.replace } } : {}) });
           asked++;
         }
         return asked;

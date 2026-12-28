@@ -24,7 +24,18 @@
     const [hb, nb] = part(b);
     return !!ha && ha === hb && !!na && na === nb;
   }
-  const indexKeysForUrl = (chapterIndex, url) => Object.entries(chapterIndex || {}).filter(([, v]) => v && v.url && sameBookUrl(v.url, url)).map(([k]) => k);
+  // Is this chapter list ({ key, url, book }) the one of the book at that address? It was read from there, or for that page (book: the list itself is at another
+  // address), or its chapters are in that page's own folder (/book/<name>, /book/<name>/chapter-1: the list's key is their folder). (library-api.js's is the same.)
+  function isListOf(ix, url) {
+    if ((ix.url && sameBookUrl(ix.url, url)) || (ix.book && sameBookUrl(ix.book, url))) return true;
+    try {
+      const u = new URL(url);
+      return u.pathname.length > 1 && ix.key === u.hostname.replace(/^www\./, "") + u.pathname.replace(/\/+$/, "");
+    } catch (e) {
+      return false;
+    }
+  }
+  const indexKeysForUrl = (chapterIndex, url) => Object.entries(chapterIndex || {}).filter(([k, v]) => v && isListOf({ key: k, url: v.url, book: v.book }, url)).map(([k]) => k);
   // the address a recorded book's chapter list is read from: its list page, or (older records) the book's own page
   const listUrlOf = (n) => (n && (n.listUrl || n.url)) || "";
 
@@ -63,7 +74,7 @@
     return C().buildNovels({ index: index || {}, have: have || new Set(), chapterIndex: chapterIndex || {}, extraNovels: [] });
   }
 
-  const api = { listAddr, hostOfUrl, sameBookUrl, indexKeysForUrl, listUrlOf, bookIdOf, infoFor, termKeys, novelsOf };
+  const api = { listAddr, hostOfUrl, sameBookUrl, isListOf, indexKeysForUrl, listUrlOf, bookIdOf, infoFor, termKeys, novelsOf };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.ShareLists = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

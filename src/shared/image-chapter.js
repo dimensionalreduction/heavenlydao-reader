@@ -144,7 +144,16 @@
     // as the page lays it out, whatever the placeholder is). Of those, the ones that share the nearest container with the most of them (not the page's banners or thumbnails).
     const wide = (im) => im.getBoundingClientRect().width >= 200;
     const isBig = (im) => (im.naturalWidth >= 300 && im.naturalHeight >= 300 && wide(im)) || (!!im.getAttribute("data-src") || !!im.getAttribute("data-lazy-src") || !!im.getAttribute("data-original")) && wide(im) && im.naturalWidth < 300 && !!imgUrl(im, href);
-    const cand = [...doc.images].filter(isBig);
+    let cand = [...doc.images].filter(isBig);
+    // (each one a link to a page of its own, three or more of them: covers of other books, not this chapter's pages. A page's picture may be a link to itself in full, to the
+    // next page, or to a page under this one's address)
+    const own = String(href).split(/[?#]/)[0].replace(/\/+$/, "");
+    const leadsTo = (im) => {
+      const a = im.closest && im.closest("a[href]");
+      const to = a ? String(a.href || "").split("#")[0] : "";
+      return /^https?:/.test(to) && !to.startsWith(own) && !/\.(?:jpe?g|png|webp|gif|avif)(?:$|\?)/i.test(to) ? to : "";
+    };
+    if (new Set(cand.map(leadsTo).filter(Boolean)).size >= 3) cand = cand.filter((im) => !leadsTo(im));
     let best = cand, most = 0;
     for (const im of cand) {
       let up = im.parentElement;

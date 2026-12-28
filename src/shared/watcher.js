@@ -211,8 +211,12 @@
         }
       }
       titles = list.map((c, i) => composeTitle(c[0], c[1], english[i]));
+      // The page the list was asked for (found.asked), kept with it when that is the book's own page, not one of its chapters: a list can be at an address that says
+      // nothing of the book's page (novelping.com: /book/<name>, its list /ajax/chapter-archive?novelId=<name>), and the book's record knows only its page.
+      const key = deps.bindingKey(list[0][2]);
+      const book = found.asked && !list.some((c) => c[2] === found.asked) && deps.bindingKey(found.asked) !== key ? found.asked : "";
       await deps.saveChapterIndex({
-        key: deps.bindingKey(list[0][2]), source: w.source, url: found.tocUrl,
+        key, source: w.source, url: found.tocUrl, ...(book ? { book } : {}),
         chapters: list.map((c, i) => [c[0], titles[i], c[2], c[1]])
       });
     }

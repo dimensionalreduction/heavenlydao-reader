@@ -237,6 +237,76 @@ const strip = (H, gutters, quiet) => {
   assert.deepStrictEqual(clean.items.map((i) => i.lines.map((l) => l.n)), [[1, 2], [3]], "an item keeps the lines it names, whatever not_text says");
 }
 
+// ---- an item that names a line far from its others (another page's): only the lines together are its own ----
+{
+  const at = (n, x0, y0) => ({ n, x0, y0, x1: x0 + 300, y1: y0 + 40 });
+  const lines = [at(1, 100, 100), at(2, 100, 150), at(3, 100, 9000), at(4, 500, 9000)], list = [{ y0: 0, y1: 2000, cut: "hard" }, { y0: 1500, y1: 10000, cut: "end" }];
+  const read = (items, not_text) => { const used = new Set(), r = CT.readMarked(JSON.stringify({ items, not_text }), list, [0, 1], 1000, lines, used); return { ...r, used: [...used].sort() }; };
+  const far = read([{ lines: [1, 2, 3], kind: "speech", text: "血算\n生化\n至急", en: "Blood count, now!" }, { lines: [3], kind: "speech", text: "はい", en: "Yes!" }]);
+  assert.deepStrictEqual(far.items.map((i) => [i.y0, i.y1, i.lines.map((l) => l.n)]), [[100, 190, [1, 2]], [9000, 9040, [3]]], "the pages between are not its place, and the far line goes to the item it belongs to");
+  assert.deepStrictEqual([far.used, [...far.said].sort()], [[1, 2, 3], [1, 2, 3]], "line 4 is in no item and not in not_text: left out");
+  const even = read([{ lines: [3, 1], kind: "speech", text: "a\nb", en: "x" }]);
+  assert.deepStrictEqual([even.items[0].lines.map((l) => l.n), even.used], [[3], [3]], "one line each: the first named");
+  assert.deepStrictEqual(read([{ lines: [3, 4], kind: "speech", text: "a\nb", en: "x" }]).items[0].lines.length, 2, "lines a little apart stay one item");
+  assert.deepStrictEqual([...read([], [1, "L4"]).said], [1, 4], "a line said to be no writing is accounted for");
+}
+
+// ---- a reading that stopped early: the lines it left out ----
+{
+  const chunk = (from, n) => Array.from({ length: n }, (_, i) => ({ n: from + i }));
+  const said = (...runs) => new Set(runs.flatMap(([a, b]) => Array.from({ length: b - a + 1 }, (_, i) => a + i)));
+  const marked = [chunk(1, 20), chunk(21, 12), chunk(33, 3), chunk(36, 17)];
+  assert.strictEqual(CT.leftFrom(marked, new Set()), 0, "nothing answered: all of it");
+  assert.strictEqual(CT.leftFrom(marked, said([1, 52])), -1, "every line accounted for");
+  assert.strictEqual(CT.leftFrom(marked, said([1, 20])), 1, "stopped after the first part");
+  assert.strictEqual(CT.leftFrom(marked, said([1, 32])), 2, "a part of 3 lines left out, and the one after it too");
+  assert.strictEqual(CT.leftFrom(marked, said([1, 32], [36, 52])), -1, "lines left out with the parts after them read (drawings, most likely) are not asked again");
+  assert.strictEqual(CT.leftFrom(marked, said([19, 52])), -1, "18 of 20 left out in the first part, the rest read: a shop's shelves, not a reading that stopped");
+  assert.strictEqual(CT.leftFrom(marked, said([1, 20], [21, 24])), 1, "stopped in the middle of a part, most of it left: from that part");
+  assert.strictEqual(CT.leftFrom(marked, said([1, 20], [21, 30])), 2, "stopped near a part's end: from the next one");
+  assert.strictEqual(CT.leftFrom(marked, said([1, 15], [21, 30], [33, 35], [36, 48])), -1, "a few left out here and there, as good answers do");
+  assert.strictEqual(CT.leftFrom([[], [], chunk(1, 2)], new Set()), -1, "parts with no lines, and two lines alone");
+  assert.strictEqual(CT.leftFrom([], new Set()), -1);
+}
+
+// ---- what the answer's marks mean: "en" is a field's name, "keep" is not for what somebody says; and the page a text is on ----
+{
+  const lines = [{ n: 1, x0: 0, y0: 10, x1: 100, y1: 40 }, { n: 2, x0: 0, y0: 400, x1: 100, y1: 430 }], list = [{ y0: 0, y1: 1000, cut: "end" }];
+  const got = CT.readMarked(JSON.stringify({ items: [{ lines: [1], kind: "speech", text: "…1,200원입니다.", en: "...That's 1,200 won.", keep: true }, { lines: [2], kind: "screen", text: "newtoki.com", en: "newtoki.com", keep: true }] }), list, [0], 700, lines, new Set());
+  assert.deepStrictEqual(got.items.map((i) => i.keep), [false, true], "speech is never kept as it was; a watermark is");
+  const asks = (into) => CT.markedReadBody(["data:x"], [[]], { from: "Korean", into }).messages[0].content[0].text;
+  assert.ok(/only the field's name: what you write in it is Japanese, never English/.test(asks("Japanese")) && !/only the field's name/.test(asks("English")) && !/only the field's name/.test(asks()), "said only for another language than English");
+  assert.ok(/only the field's name/.test(CT.readPrompt(1, { from: "Korean", into: "Japanese" })), "and in the reading with no finder");
+  assert.deepStrictEqual([CT.sizeFor({ text: "Hello" }, "こんにちは"), CT.sizeFor({ text: "안녕" }, "こんにちは"), CT.sizeFor({ text: "你好" }, "こんにちは"), CT.sizeFor({ text: "Hello" }, "안녕")], [0.85, 1, 1, 1], "Japanese in place of Latin letters: a little smaller");
+  const strip = { tops: [0, 1000], heights: [1000, 1000] };
+  assert.deepStrictEqual([CT.pageRows(strip, { y0: 980, y1: 1200 }), CT.pageRows(strip, { y0: 900, y1: 1100 }), CT.pageRows(strip, { y0: 5, y1: 90 })], [[1000, 2000], null, [0, 1000]], "the page a text is on; none for one across the cut");
+}
+
+// ---- where a line may break in a language written without spaces ----
+{
+  const plain = (t, loose) => CT.piecesOf(t, loose).map((w) => (typeof w === "string" ? w : w.t)), all = (t, loose) => plain(t, loose).join("");
+  assert.deepStrictEqual(CT.piecesOf("Well, who would\neasily want"), ["Well,", "who", "would", "easily", "want"], "with spaces: at them");
+  assert.deepStrictEqual(CT.piecesOf("안녕하세요 오랜만"), ["안녕하세요", "오랜만"], "Korean too");
+  const ja = "……それに、私たちの街の魔女、コモナのサフランを「忘れて」はいけません！";
+  for (const loose of [false, true]) {
+    assert.strictEqual(all(ja, loose), ja, "nothing lost");
+    assert.ok(plain(ja, loose).length > 8, "it can break in many places");
+    assert.ok(plain(ja, loose).every((p) => !/^[、。！」ー]/.test(p) && !/「$/.test(p)), "no line starts with a closing mark or ends with an opening one: " + plain(ja, loose).join("|"));
+  }
+  assert.ok(plain(ja).includes("コモナの"), "a name in katakana is whole, its particle with it: " + plain(ja).join("|"));
+  assert.ok(plain("月給は38,000円です。", true).some((p) => p.startsWith("38,000")), "a number is not broken");
+  assert.strictEqual(all("別忘了我們本地的\n女巫藏紅花！"), "別忘了我們本地的女巫藏紅花！", "a line break between two characters is no space");
+  assert.deepStrictEqual(CT.piecesOf("世界 now").filter((w) => typeof w === "string").pop(), "now", "a space that is there stays one");
+  const measure = (t, size) => [...t].reduce((a, c) => a + (c.charCodeAt(0) > 255 ? 1 : 0.5) * size, 0), area = new Uint8Array(120 * 220).fill(1);
+  const fit = CT.fitPieces(ja, (words) => CT.layout(area, 120, 220, { x: 60, y: 110 }, words, measure, { maxSize: 30 }));
+  assert.ok(fit && fit.size >= 18 && fit.lines.length > 4 && fit.lines.map((l) => l.text).join("") === ja, "lettered down the bubble, no spaces put in: " + JSON.stringify(fit && fit.lines.map((l) => l.text)));
+  assert.ok(fit.lines.every((l) => measure(l.text, fit.size) <= 120), "no line wider than the bubble");
+  const box = CT.fitPieces(ja, (words) => CT.fitBoxText(words, 120, 220, measure, 10, 44));
+  assert.ok(box && box.size >= 18 && box.lines.join("") === ja, "and over art the same");
+  const thin = new Uint8Array(44 * 300).fill(1), long = "申し訳ございませんでした", narrow = (words) => CT.layout(thin, 44, 300, { x: 22, y: 150 }, words, measure, { maxSize: 20 });
+  assert.ok(CT.fitPieces(long, narrow).size >= 13 && CT.fitPieces(long, narrow).size > ((narrow(CT.piecesOf(long)) || {}).size || 0), "a bubble too narrow for whole words: broken inside them, not tiny");
+}
+
 // ---- a bubble's lines are numbered one after another: two bubbles side by side, their rows at the same heights (mh160mh.com 86691162, picture 2, as the finder found
 // them on its 800 px strip: 不可能！ alone, 他不是死在 / 渺渺宇宙中 / 了吗？ in the middle, 假的！肯定只 / 是一道阵法投 / 影罢了！ on the right). Numbered by their tops
 // they alternated, the reading gave all six to the middle bubble, and the right one's text was lost ----

@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
 
-function load(tabAt, inTab) {
+function load(tabAt, inTab, more) {
   const listeners = [];
   let clock = 1000000;
   const state = { created: [], removed: [], ran: [], cookies: [], set: [], asked: [], polls: 0, updated: [], advance: (ms) => { clock += ms; }, stamps: { "empirenovel.com/novel/necro#2": 1, "empirenovel.com/novel/other#2": 2, "69shuba.tw/book/390935#2": 3 }, nextTab: 7 };
@@ -32,6 +32,7 @@ function load(tabAt, inTab) {
       storage: { local: { get: async () => ({ bookCapturedAt: JSON.parse(JSON.stringify(state.stamps)) }), set: async (o) => { state.stamps = o.bookCapturedAt; } } }
     }
   };
+  Object.assign(ctx, more || {});
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "src", "shared", "book-visit.js"), "utf8"), ctx, { filename: "book-visit.js" });
   const say = (tabId, msg) => listeners.forEach((f) => f(msg, tabId == null ? {} : { tab: { id: tabId } }));
@@ -143,6 +144,17 @@ function load(tabAt, inTab) {
   assert.strictEqual(plain(await BookVisit.fetchIn("https://x.example/novel")).status, 429);
   assert.strictEqual(plain(await BookVisit.fetchIn("https://x.example/novel")).status, 429, "(and the tab stays for the next try)");
   assert.strictEqual(state.created.length, 1);
+  // a check of the site's own, sent with "unavailable": the tab goes to the page and to the front, and the page is asked for again once it shows another than the check
+  const checkBody = Buffer.from("<title>Одну минуту…</title><div class='captcha'>Если вы человек</div>").toString("base64");
+  const checked = (passes) => {
+    const seen = load((polls) => ({ status: "complete", title: polls < 2 ? "Novel" : passes && polls > 14 ? "Novel 7" : "Одну минуту…" }), (address) => (seen.state.polls > 14 && passes ? { ok: true, status: 200, url: address, type: "", body: "b2s=" } : { ok: true, status: 503, url: address, type: "", body: checkBody }), { RawSources: require("../src/shared/raw-sources.js"), TextDecoder, Uint8Array, atob });
+    return seen;
+  };
+  ({ BookVisit, state } = checked(true));
+  assert.strictEqual(plain(await BookVisit.fetchIn("https://x.example/novel/7")).status, 200);
+  assert.ok(state.updated.some(([, o]) => o.active === true), "in front, for the person");
+  ({ BookVisit, state } = checked(false));
+  assert.match(plain(await BookVisit.fetchIn("https://x.example/novel/7")).error, /check was not passed/);
   // the same site asked by several at once: one tab
   ({ BookVisit, state } = load((polls) => (polls < 4 ? { status: "loading", title: "" } : { status: "complete", title: "Novel" })));
   const together = await Promise.all([1, 2, 3].map((n) => BookVisit.fetchIn("https://x.example/novel/" + n)));

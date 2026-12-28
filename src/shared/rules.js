@@ -20,12 +20,16 @@
     ]],
     ["Chapter text", [
       { id: "selector", label: "The chapter's text", hint: "The element that holds it, like div.content or #chapter-body. For a built-in site, leave it empty to keep the built-in one", mono: true, wide: true },
+      { id: "shown", label: "Read chapters as shown", hint: "From the page as a tab shows it", check: true },
       { id: "illustrations", label: "Keep the pictures in the text", hint: "Pictures between the paragraphs are fetched with the chapter and shown where they are", check: true },
+      { id: "junkLines", label: "Lines to leave out", hint: "Like ADVERTISING | Read the latest chapters at *", wide: true },
       { id: "junk", label: "Remove from the text", hint: "Elements inside it that are not story (ads, notices), like .ad, #share", mono: true, wide: true },
       { id: "charset", label: "Text encoding", hint: "Leave on automatic unless the text comes out as garbage", select: [["", "Automatic"], ...UR.CHARSETS.map((c) => [c, c])] }
     ]],
     ["Chapter pictures (a comic)", [
       { id: "images", label: "The chapter's pictures", hint: "The <img> elements or the box that holds them, like #pages img or div.reader", mono: true, wide: true },
+      { id: "scroll", label: "Scroll through the page for them", hint: "With Read chapters as shown", check: true },
+      { id: "turn", label: "Key that turns the page", hint: "ArrowRight, with Read chapters as shown" },
       { id: "scriptPictures.name", label: "…or the list of them in the page's script", hint: "The variable that holds it, like chapterImages", mono: true },
       { id: "scriptPictures.prefix", label: "Their server", hint: "Put before an address in the list that starts with /, like https://img.example.com", mono: true },
       { id: "scriptPictures.base64", label: "The list is base64", check: true }
@@ -40,8 +44,10 @@
       { id: "toc.pick", label: "Which box", hint: "first, last, or a number (0 is the first)", select: [["first", "the first"], ["last", "the last"], ["1", "the second"], ["2", "the third"]] },
       { id: "toc.gallery", label: "…or one chapter: the links to its pages, a picture each", hint: "On the book's page, like #thumbnail-container a", mono: true },
       { id: "toc.reverse", label: "The list shows the newest chapter first", check: true },
+      { id: "toc.shown", label: "Read the list as shown", hint: "From the page as a tab shows it", check: true },
+      { id: "toc.titleIn", label: "Where a chapter's title is in its link", hint: "When much else is in it", mono: true },
       { id: "toc.titleDrop", label: "Leave out of each chapter's title", hint: "Parts of a link that are not the title, like the date: .small, time", mono: true },
-      { id: "toc.pagesKind", label: "The list runs over several pages", select: [["", "No"], ["numbered", "Yes: a bar of page numbers (…?page=2 … ?page=76): every page up to the highest"], ["options", "Yes: a page selector names them (<option>)"], ["links", "Yes: links lead to the other pages"]] },
+      { id: "toc.pagesKind", label: "The list runs over several pages", select: [["", "No"], ["numbered", "Yes: a bar of page numbers (…?page=2 … ?page=76): every page up to the highest"], ["counted", "Yes: numbered, asked for one after another (no bar in the page as downloaded)"], ["options", "Yes: a page selector names them (<option>)"], ["links", "Yes: links lead to the other pages"], ["next", "Yes: each page links to the next one"], ["button", "Yes: a button brings the next page (the list read as shown)"]] },
       { id: "toc.pagesSelector", label: "The page selector or links", hint: "Like #pages option, ul.pager a or ul.pagination a", mono: true },
       { id: "toc.pagesAttr", label: "Attribute holding each page's address", hint: "For a page selector: value or data-url", mono: true },
       { id: "toc.gap", label: "Pause between list pages (ms)", hint: "500 to 30000; leave blank for 1000", number: true },
@@ -49,6 +55,7 @@
       { id: "toc.listTo", label: "…the list is at", hint: "Like https://example.com/list/$1/ ($1 is the group above)", mono: true, wide: true }
     ]],
     ["Chapter list from the site's data (optional)", [
+      { id: "toc.json.script", label: "The data's name, when it is in the list's page", hint: "Like __NEXT_DATA__", mono: true },
       { id: "toc.json.items", label: "Where the chapters are in the data", hint: "Like items or data.chapters; empty when the data is the list", mono: true },
       { id: "toc.json.title", label: "Each chapter's title", hint: "Like title", mono: true },
       { id: "toc.json.link", label: "Each chapter's address", hint: "Like https://example.com/novel/$1/{number}", mono: true, wide: true },
@@ -117,18 +124,37 @@
   const baseOf = (spec) => UR.baseFor(UR.cleanHost(spec && spec.host));
   const check = (spec) => UR.validate(spec, baseOf(spec));
 
+  let loaded = {}; // the rule put in the form: what Calibrate saves and the form has no field for (a chapter's pages joined, the list's order, one upload of each chapter, its menu's addresses, pictures in the site's data) stays in it
+
   // the form -> a spec (not yet checked)
   function specFromForm() {
-    const spec = { host: val("host"), name: val("name"), selector: val("selector"), images: val("images"), slugSuffix: val("slugSuffix"), illustrations: val("illustrations"), junk: val("junk"), charset: val("charset") };
+    const spec = { host: val("host"), name: val("name"), selector: val("selector"), images: val("images"), slugSuffix: val("slugSuffix"), illustrations: val("illustrations"), junk: val("junk"), junkLines: val("junkLines"), charset: val("charset") };
     const toc = {
-      list: val("toc.list"), boxes: val("toc.boxes"), pick: val("toc.pick"), gallery: val("toc.gallery"), reverse: val("toc.reverse"), gap: val("toc.gap"), titleDrop: val("toc.titleDrop"),
+      list: val("toc.list"), boxes: val("toc.boxes"), pick: val("toc.pick"), gallery: val("toc.gallery"), reverse: val("toc.reverse"), gap: val("toc.gap"), titleDrop: val("toc.titleDrop"), titleIn: val("toc.titleIn"),
       pages: { kind: val("toc.pagesKind"), selector: val("toc.pagesSelector"), attr: val("toc.pagesAttr") },
       listUrl: { match: val("toc.listMatch"), to: val("toc.listTo") },
-      json: { items: val("toc.json.items"), title: val("toc.json.title"), link: val("toc.json.link"), page: val("toc.json.page"), count: val("toc.json.count"), pages: val("toc.json.pages") }
+      json: { script: val("toc.json.script"), items: val("toc.json.items"), title: val("toc.json.title"), link: val("toc.json.link"), page: val("toc.json.page"), count: val("toc.json.count"), pages: val("toc.json.pages") }
     };
-    if (toc.list || toc.boxes || toc.gallery || toc.pages.selector || toc.gap || toc.listUrl.match || toc.listUrl.to || toc.reverse || toc.json.title || toc.json.link || toc.json.items) spec.toc = toc;
+    const had = loaded.toc || {};
+    if (had.sort) toc.sort = had.sort;
+    if (had.open) toc.open = had.open;
+    for (const k of ["option", "rows"]) if (had[k] && had.list === toc.list) toc[k] = had[k];
+    if (had.once) toc.once = true;
+    if (had.post) toc.post = true;
+    if (had.json && had.json.by) toc.json.by = had.json.by;
+    if (had.pages && had.pages.url && had.pages.kind === toc.pages.kind) toc.pages.url = had.pages.url;
+    if (loaded.parts === true) spec.parts = true;
+    for (const f of ["under", "sections"]) if (loaded[f]) spec[f] = loaded[f];
+    if (val("shown")) spec.shown = true;
+    if (val("scroll")) spec.scroll = true;
+    if (val("turn")) spec.turn = val("turn");
+    if (val("toc.shown")) toc.shown = true;
+    if (toc.list || toc.boxes || toc.gallery || toc.pages.selector || toc.pages.kind === "counted" || toc.gap || toc.listUrl.match || toc.listUrl.to || toc.reverse || toc.json.title || toc.json.link || toc.json.items) spec.toc = toc;
     const json = { match: val("json.match"), to: val("json.to"), text: val("json.text"), next: val("json.next") };
-    if (json.match || json.to || json.text) spec.json = json;
+    if (json.match || json.to || json.text) {
+      if (!json.text && loaded.json) for (const f of ["pictures", "picture", "prefix", "images", "selector"]) if (loaded.json[f]) json[f] = loaded.json[f]; // (a chapter's pictures in the data, or a piece of a page)
+      spec.json = json;
+    }
     const scriptPictures = { name: val("scriptPictures.name"), prefix: val("scriptPictures.prefix"), base64: val("scriptPictures.base64") };
     if (scriptPictures.name || scriptPictures.prefix) spec.scriptPictures = scriptPictures;
     const nav = { next: val("nav.next"), prev: val("nav.prev") };
@@ -142,6 +168,7 @@
   function fillForm(spec) {
     const s = spec || {};
     const t = s.toc || {};
+    loaded = s;
     setVal("host", s.host);
     setVal("name", s.name);
     setVal("selector", s.selector);
@@ -151,7 +178,12 @@
     setVal("scriptPictures.base64", !!(s.scriptPictures && s.scriptPictures.base64));
     setVal("slugSuffix", s.slugSuffix);
     setVal("illustrations", s.illustrations);
+    setVal("shown", s.shown);
+    setVal("scroll", s.scroll);
+    setVal("turn", s.turn);
+    setVal("toc.shown", t.shown);
     setVal("junk", s.junk);
+    setVal("junkLines", (s.junkLines || []).join(" | "));
     setVal("charset", s.charset);
     setVal("toc.list", t.list);
     setVal("toc.boxes", t.boxes);
@@ -159,13 +191,14 @@
     setVal("toc.gallery", t.gallery);
     setVal("toc.reverse", t.reverse);
     setVal("toc.titleDrop", t.titleDrop);
+    setVal("toc.titleIn", t.titleIn);
     setVal("toc.gap", t.gap);
     setVal("toc.pagesKind", t.pages ? t.pages.kind : "");
     setVal("toc.pagesSelector", t.pages ? t.pages.selector : "");
     setVal("toc.pagesAttr", t.pages ? t.pages.attr : "");
     setVal("toc.listMatch", t.listUrl ? t.listUrl.match : "");
     setVal("toc.listTo", t.listUrl ? t.listUrl.to : "");
-    for (const f of ["items", "title", "link", "page", "count", "pages"]) setVal("toc.json." + f, t.json ? t.json[f] : "");
+    for (const f of ["script", "items", "title", "link", "page", "count", "pages"]) setVal("toc.json." + f, t.json ? t.json[f] : "");
     for (const f of ["match", "to", "text", "next"]) setVal("json." + f, s.json ? s.json[f] : "");
     for (const f of UR.BOOK_FIELDS) setVal("book." + f, s.book ? s.book[f] : "");
     setVal("book.titleDrop", s.book ? s.book.titleDrop : "");
@@ -291,11 +324,11 @@
   $("addBtn").onclick = () => open("");
   $("cancelBtn").onclick = closeEditor;
   $("loadJson").onclick = () => {
-    try {
-      const parsed = JSON.parse($("json").value);
-      fillForm(parsed);
-      showErrors(check(parsed).errors);
-    } catch (e) {
+    const { raw } = UR.readShared($("json").value); // (as the popup's Paste calibration reads it: the text round a copied one is passed over)
+    if (raw) {
+      fillForm(raw);
+      showErrors(check(raw).errors);
+    } else {
       $("saveNote").className = "note bad";
       $("saveNote").textContent = "That is not JSON.";
     }
@@ -343,7 +376,9 @@
         // the chapter's text from the site's data
         const page = await fetchForTrial(rule, v.spec.host, rule.textUrl(address));
         const read = await rule.fromHtml(page.html, page.url);
-        if (!read) return say("Nothing found: the data at " + page.url + " has no text at " + v.spec.json.text + ".");
+        const j = v.spec.json;
+        if (!read) return say("Nothing found: the data at " + page.url + " has " + (j.text ? "no text at " + j.text : j.pictures ? "no pictures at " + j.pictures : "nothing matching " + (j.images || j.selector)) + ".");
+        if (read.urls) return say(read.urls.length + " pictures.\nThe chapter's data: " + page.url + "\nThe next chapter's address: " + (read.next || "not found") + "\n\n" + [...read.urls.slice(0, 3), read.urls.length > 6 ? "…" : "", ...read.urls.slice(3).slice(-3)].filter(Boolean).join("\n"));
         say(read.text.split("\n").length + " paragraphs, " + read.text.length + " characters.\nThe chapter's data: " + page.url + "\nThe next chapter's address: " + (read.next || "not found") + "\n\n" + clip(read.text, 900));
       } else if (kind === "chapter") {
         const page = await fetchForTrial(rule, v.spec.host, address);

@@ -6,6 +6,26 @@ const RS = require(path.join(__dirname, "..", "src", "shared", "raw-sources.js")
 globalThis.RawSources = RS;
 for (const f of require("../tools/sources").dataFiles()) require(f);
 
+// ---- lines that are not story, by their words (rule.junkLines), and what a page keeps out of sight ----
+{
+  const text = "The sword fell.\nADVERTISING\nRead the latest chapters at site.example today!\nHe read the latest chapters at home.\n12 readers liked chapter 3.5\nAdvertising\nThe end.";
+  assert.strictEqual(RS.dropLines(text, ["advertising", "Read the latest chapters at *", "# readers liked chapter #"]), "The sword fell.\nHe read the latest chapters at home.\nThe end.");
+  assert.strictEqual(RS.dropLines(text, []), text);
+  assert.strictEqual(RS.dropLines(text, ["*", " # "]), text, "a pattern with no words of its own drops nothing");
+  assert.ok(RS.lineTest(["(a+b)? [x]"])("(a+b)? [x]"), "its words as they are");
+  // (elements as a page has them: class, style, hidden)
+  const el = (words, attrs = {}) => { const e = { textContent: words, gone: false, contains: (o) => o === e, hasAttribute: (k) => k in attrs, getAttribute: (k) => (k in attrs ? attrs[k] : null), remove: () => { e.gone = true; } }; return e; };
+  const read = (css, els) => {
+    const box = { querySelectorAll: (s) => (s === "[hidden], [style], [class]" ? els : []), get textContent() { return els.filter((e) => !e.gone).map((e) => e.textContent).join("\n"); } };
+    return RS.readText({ querySelector: () => box, querySelectorAll: (s) => (s === "style" ? [{ textContent: css }] : []) }, { selector: "x" }).text.split("\n");
+  };
+  const story = "A long line of the story, and another one after it, and one more to end it all with.";
+  assert.deepStrictEqual(read(".cnA1{ speak: never; display:none } .b{color:red}", [el(story), el(story, { class: "b" }), el("Stolen text.", { class: "x cnA1" })]), [story, story], "by a class the page's own <style> hides");
+  assert.deepStrictEqual(read("", [el(story), el("a", { style: "color:red;font-size:0px" }), el("b", { hidden: "" }), el("Seen", { style: "display:block" })]), [story, "Seen"], "by its own style, or hidden");
+  assert.deepStrictEqual(read("@media print{.p{display:none}} .a .q{display:none}", [el(story, { class: "p" }), el("One", { class: "q" })]), [story, "One"], "(on paper only, or only inside another: left)");
+  assert.deepStrictEqual(read(".s{display:none}", [el("Loading"), el(story, { class: "s" })]), ["Loading", story], "a story hidden whole until a script shows it stays");
+}
+
 // ---- a text chapter's pictures (rule.illustrations): lines of the text, numbered, their addresses on the side ----
 {
   globalThis.ImageChapter = require(path.join(__dirname, "..", "src", "shared", "image-chapter.js"));
@@ -19,7 +39,7 @@ for (const f of require("../tools/sources").dataFiles()) require(f);
     querySelectorAll: (sel) => (sel === "img" ? imgs : []),
     get textContent() { return nodes.filter((n) => n.t != null).map((n) => n.t).join("\n"); }
   };
-  const doc = { querySelector: () => box, createElement: () => ({ textContent: "" }) };
+  const doc = { querySelector: () => box, querySelectorAll: () => [], createElement: () => ({ textContent: "" }) };
   const rule = { selector: ".story", illustrations: true };
   const read = RS.readText(doc, rule, "https://x.example/book/chapter/1", 0);
   assert.deepStrictEqual(read.urls, ["https://x.example/a/1.webp", "https://x.example/a/2.webp"], "two pictures, each once; an icon and a plain-http picture are not kept");
@@ -33,7 +53,7 @@ for (const f of require("../tools/sources").dataFiles()) require(f);
     const img = { getAttribute: (k) => (k === "src" ? "/a/9.webp" : null), replaceWith: (line) => { nodes[1].t = line.textContent; } };
     return { box: { querySelectorAll: (sel) => (sel === "img" ? [img] : []), get textContent() { return nodes.filter((n) => n.t != null).map((n) => n.t).join("\n"); } } };
   };
-  const doc = (m) => ({ querySelector: () => m.box, createElement: () => ({ textContent: "" }) });
+  const doc = (m) => ({ querySelector: () => m.box, querySelectorAll: () => [], createElement: () => ({ textContent: "" }) });
   const m1 = mk();
   assert.strictEqual(RS.readText(doc(m1), { selector: "x", illustrations: true }, "https://x.example/c/2", 4).text, "Words.\n" + IC.mark(5), "numbered from the number before");
   const m2 = mk();
@@ -113,6 +133,17 @@ assert.strictEqual(RS.decode(latin, "text/html", null).includes("Café crème br
 assert.strictEqual(RS.charsetOf(latin, "text/html; charset=utf-8", null), "utf-8", "one that says UTF-8 is read so when no Chinese encoding reads it");
 assert.strictEqual(RS.charsetOf(gbkPage, "text/html; charset=utf-8", { selector: "x", charset: "utf-8" }), "utf-8", "a rule that says UTF-8 is believed");
 assert.strictEqual(RS.charsetOf(big5Page, "text/html; charset=big5", null), "big5", "a page that says its encoding is believed");
+// the same for the other scripts of old pages
+const oneByte = (cs) => (text) => { const map = new Map(); for (let b = 128; b < 256; b++) { const c = new TextDecoder(cs).decode(Uint8Array.of(b)); if (c !== "\ufffd" && !map.has(c)) map.set(c, b); } return Uint8Array.from([...text].map((c) => (c.charCodeAt(0) < 128 ? c.charCodeAt(0) : map.get(c) || 63))); };
+const storyJa = "彼女は古い本を手に取り、ゆっくりと頁をめくった。そこには見たこともない文字で魔法の言葉が書かれていた。遠くで鐘の音が三度鳴り、町の人々が目を覚まし始めた。";
+const storyKo = "그녀는 오래된 책을 집어 들고 천천히 책장을 넘겼다. 그곳에는 본 적도 없는 글자로 마법의 말이 적혀 있었다. 멀리서 종소리가 세 번 울리고 마을 사람들이 눈을 뜨기 시작했다.";
+const storyRu = "Она взяла старую книгу и медленно перевернула страницу. Там незнакомыми буквами были написаны слова заклинания. Вдалеке трижды прозвонил колокол, и люди стали просыпаться.";
+for (const [cs, text, enc, has] of [["shift_jis", storyJa, encoderOf("shift_jis"), "魔法の言葉"], ["euc-jp", storyJa, encoderOf("euc-jp"), "魔法の言葉"], ["euc-kr", storyKo, encoderOf("euc-kr"), "마법의 말이"], ["windows-1251", storyRu, oneByte("windows-1251"), "слова заклинания"]]) {
+  const bytes = htmlOf(enc(text));
+  assert.strictEqual(RS.charsetOf(bytes, "text/html", null), cs, cs + " that says nothing is read as " + cs);
+  assert.ok(RS.decode(bytes, "text/html", null).includes(has));
+  assert.strictEqual(RS.charsetOf(bytes, "text/html; charset=utf-8", null), cs, "and one that says UTF-8 and plainly is not");
+}
 // a rule's encoding (copied from a WebToEpub parser) and a page that says UTF-8: the page is believed when it is UTF-8 (69shuba.tw has moved to UTF-8;
 // marxists.org's English pages are not the Chinese ones its parser decodes as GBK), and the rule when it is not
 const gbkRule = { selector: "x", charset: "gbk" };
@@ -167,8 +198,8 @@ const page = (selMatch, box) => ({
 const throwing = { querySelector: () => { throw new SyntaxError("bad selector"); } };
 assert.strictEqual(RS.textOf(throwing, { selector: "div[" }), "", "a bad content selector gives no text, not an error");
 {
-  const box = { textContent: "story", querySelectorAll: (sel) => { if (sel === "br" || /^p,/.test(sel)) return []; throw new SyntaxError("bad junk"); } };
-  assert.strictEqual(RS.textOf({ querySelector: () => box }, { selector: "div", junk: "p[[" }), "story", "a bad junk selector leaves the junk but still gives the story");
+  const box = { textContent: "story", querySelectorAll: (sel) => { if (sel === "br" || /^p,|^\[hidden\]/.test(sel)) return []; throw new SyntaxError("bad junk"); } };
+  assert.strictEqual(RS.textOf({ querySelector: () => box, querySelectorAll: () => [] }, { selector: "div", junk: "p[[" }), "story", "a bad junk selector leaves the junk but still gives the story");
 }
 
 // ---- chapters split into parts ----
@@ -295,7 +326,7 @@ assert.strictEqual(n5[0].url, "https://www.novel543.com/0123456789/8096_1.html",
     querySelectorAll: (sel) => (sel === "br" ? [] : /^p,/.test(sel) ? ps : []),
     get textContent() { return ps.map((p) => p.t).join(""); }
   };
-  const doc = { querySelector: () => box };
+  const doc = { querySelector: () => box, querySelectorAll: () => [] };
   assert.strictEqual(RS.textOf(doc, { selector: "div.c" }), "First paragraph.\nSecond paragraph.\nThird.", "one line per paragraph");
 })();
 
@@ -330,6 +361,17 @@ assert.strictEqual(RS.stripScripts('<a onclick="x()" href=1>t</a><script>var a=1
   const three = [at(2), at(3)];
   await RS.tocMorePages({ first: base, more: three, read: async () => { throw new Error("not read"); }, max: 150 });
   assert.strictEqual(three.length, 2);
+  // a list whose pages each name only the next one (toc.pages { kind: "next" }: novelnice.com's /chapters, ?page=2 ... ?page=15): followed from one page, past 40
+  const chainBase = "https://site.test/read/x/chapters";
+  const page = (n) => chainBase + "?page=" + n + "&sort=asc";
+  const chain = [page(2)];
+  let chainReads = 0;
+  await RS.tocMorePages({ first: chainBase, more: chain, chain: true, max: 150, read: async (u) => { chainReads++; const n = Number(/page=(\d+)/.exec(u)[1]); return n < 60 ? [page(n + 1)] : []; } });
+  assert.deepStrictEqual([chain.length, chain[0], chain[58]], [59, page(2), page(60)], "pages 2..60, each read once for the one after it");
+  assert.strictEqual(chainReads, 59);
+  const notChain = [page(2)];
+  await RS.tocMorePages({ first: chainBase, more: notChain, read: async () => { throw new Error("not read"); }, max: 150 });
+  assert.strictEqual(notChain.length, 1, "(without chain, one page is not followed)");
   console.log("OK — a window of pages is followed to the end");
 })().catch((e) => { console.error(e); process.exit(1); });
 
@@ -339,6 +381,15 @@ assert.strictEqual(RS.stripScripts('<a onclick="x()" href=1>t</a><script>var a=1
   assert.strictEqual(UR.listUrlRule("https://wfwf528.com/list?toon=4132&s=n", "/view?toon=4132&num=2128"), null, "a book named in the query has no path rule");
   assert.strictEqual(UR.listUrlRule("https://wfwf528.com/list?toon=4132&s=n", "/list?toon=4132&s=n"), null, "even where the chapter's path is the list's");
   assert.ok(UR.listUrlRule("https://example.com/book/390935", "/book/390935/12.html"), "a book in the path still has one");
+}
+
+// ---- the site's bot check in place of a page ----
+{
+  const own = "<html><head><title>Одну минуту…</title></head><body><div class='captcha-box'>Если вы человек, нажмите на похожую картинку</div></body></html>";
+  assert.deepStrictEqual([503, 429, 403, 200].map((s) => RS.isCheckPage(own, s)), [true, true, true, false], "a check of the site's own, by its status and what it is");
+  assert.strictEqual(RS.isCheckPage("<title>Just a moment...</title>"), true, "(by its title, whatever the status)");
+  assert.strictEqual(RS.isCheckPage("<title>503 Service Temporarily Unavailable</title><center>nginx</center><script src='/cdn-cgi/challenge-platform/scripts/jsd/main.js'></script>", 503), false, "a site that is down");
+  assert.strictEqual(RS.isCheckPage("<title>The Captcha</title>" + "<a href='/c/1'>Chapter</a>".repeat(12), 503), false, "a page with links in it");
 }
 
 console.log("OK — raw-sources checks passed");

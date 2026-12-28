@@ -32,8 +32,10 @@
       { model: "z-ai/glm-5.3-flash", pay: ["openrouter", "tickets"] },
       { model: "google/translate", pay: ["free"] }
     ],
-    // a character's picture (made when the person presses the button): the cheapest image model for now (2026-10-28: about $0.034, 67 tickets); an OpenRouter key or tickets
+    // a character's picture (made when the person presses the button): FLUX 3 Image Klein (2026-11-26: $0.009, 18 tickets, through OpenRouter's images API), then Gemini 3.1 Flash
+    // Lite Image (2026-10-28: about $0.034, 67 tickets, through the chat); an OpenRouter key, then tickets
     image: [
+      { model: "black-forest-labs/flux-3-image-klein", pay: ["openrouter", "tickets"] },
       { model: "google/gemini-3.1-flash-lite-image", pay: ["openrouter", "tickets"] }
     ],
     // a chapter of pictures translated in its pictures (docs/COMICS.md, comics.js): where its text is (the text detector on this device, free; or a vision model's boxes),
@@ -160,11 +162,25 @@
       clear: () => out.clear()
     };
   }
+  // A character's picture asked of a model (footer.js makePicture, the playground's /api/image): a model that writes text too (Gemini's and GPT-5's image models) through the chat,
+  // any other (FLUX 3 Image Klein: only OpenRouter's images API takes it) through the images API, as a portrait. -> { path (after the provider's address), body }
+  const PICTURE_CHAT = /^(google\/gemini-|openai\/gpt-\d)/;
+  const pictureAsk = (model, prompt) => (PICTURE_CHAT.test(model)
+    ? { path: "/chat/completions", body: { model, messages: [{ role: "user", content: prompt }], modalities: ["image", "text"], usage: { include: true } } }
+    : { path: "/images", body: { model, prompt, aspect_ratio: "3:4", resolution: "1K", usage: { include: true } } });
+  // the picture in either's answer (a data: URL), or ""
+  function pictureOf(answer) {
+    const chat = ((((answer && answer.choices) || [])[0] || {}).message || {}).images;
+    const url = chat ? (((chat[0] || {}).image_url) || {}).url : "";
+    if (/^data:image\//.test(String(url || ""))) return url;
+    const d = answer && Array.isArray(answer.data) && answer.data[0];
+    return d && typeof d.b64_json === "string" && d.b64_json ? "data:" + (d.media_type || "image/png") + ";base64," + d.b64_json : "";
+  }
   // A pair as a select's value, and back
   const keyOf = (c) => (c ? c.pay + "\n" + c.model : "");
   const fromKey = (v) => { const i = String(v || "").indexOf("\n"); return i > 0 ? { pay: v.slice(0, i), model: v.slice(i + 1) } : null; };
 
-  const api = { BASE, RULES, DEFAULTS, KINDS, GOOGLE, PRESETS, FLUX, GPT_IMAGE, kindOf, idFor, isFree, isAddress, canPay, allows, choices, logText, STEP_NAMES, drawMode, RULES_VERSION, best, skipFor, skipList, keyOf, fromKey, rowsOf, defaultRows, sameRows, cleanRows, useRules, savedOf, presetOf };
+  const api = { BASE, RULES, DEFAULTS, KINDS, GOOGLE, PRESETS, FLUX, GPT_IMAGE, kindOf, idFor, isFree, isAddress, canPay, allows, choices, logText, STEP_NAMES, drawMode, RULES_VERSION, pictureAsk, pictureOf, best, skipFor, skipList, keyOf, fromKey, rowsOf, defaultRows, sameRows, cleanRows, useRules, savedOf, presetOf };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.Pay = api;
   // (in the page: the person's changes from the last visit, and again whenever they are made)

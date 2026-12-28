@@ -225,6 +225,14 @@ const watch = (over = {}) => ({ id: "wtr-lab:1|wtr-lab.com", novel: "wtr-lab:1",
   await W.apply(tocDeps(tocList(2), uw({}), lg), uw({}), { kind: "toc", tocUrl: "https://www.uuread.tw/9", chapters: tocList(2) }, T);
   assert.strictEqual(lg.indexes[1].chapters[0][1], "Chapter 1: EN-标题1", "and the second pass saves the list again with English titles");
 
+  // ---- the book's page a list was asked for is saved with it (the list itself can be at another address), a chapter's is not ----
+  lg = L();
+  const askedOf = async (asked) => { lg.indexes.length = 0; await W.apply(tocDeps(tocList(2), uw({}), lg), uw({}), { kind: "toc", asked, tocUrl: "https://www.uuread.tw/ajax/list?id=nine", chapters: tocList(2), quick: true }, T); return lg.indexes[0].book; };
+  assert.strictEqual(await askedOf("https://www.uuread.tw/book/nine"), "https://www.uuread.tw/book/nine", "asked for the book's page: it is kept");
+  assert.strictEqual(await askedOf("https://www.uuread.tw/chapter/9/101.html"), undefined, "asked for one of its chapters: that is no book's page");
+  assert.strictEqual(await askedOf("https://www.uuread.tw/chapter/9/gone.html"), undefined, "nor is a chapter the list does not have (its chapters' folder)");
+  assert.strictEqual(await askedOf(undefined), undefined, "a watch's look says no page");
+
   // ---- a first look with nothing known is a baseline: no flood of "new" chapters ----
   saved.length = 0;
   notices.length = 0;

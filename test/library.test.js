@@ -45,6 +45,23 @@ const PNG = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 
   assert.deepStrictEqual(await byUrl("https://www.69shuba.com/book/3903.htm"), ["69shuba.com/txt/3903"], "the book's info page");
   assert.deepStrictEqual(await byUrl("https://www.69shuba.com/book/39031.htm"), [], "not another book");
   assert.deepStrictEqual(await byUrl("https://69shuba.tw/book/3903/"), [], "nor the same number on another site");
+  // a list at an address of its own (novelping.com's /ajax/chapter-archive), found by the book's page: its chapters are in that page's folder ...
+  const Share = require("../src/shared/share-lists.js");
+  const PING = "https://novelping.com/book/just-became-a-nepotism-hire", ajax = "https://novelping.com/ajax/chapter-archive?novelId=just-became-a-nepotism-hire";
+  await A.api("PUT", "/api/chapter-index", { key: "novelping.com/book/just-became-a-nepotism-hire", source: "novelping.com", url: ajax, chapters: [[1, "One", PING + "/chapter-1-one"]] });
+  assert.deepStrictEqual(await byUrl(PING), ["novelping.com/book/just-became-a-nepotism-hire"], "the book's page is its chapters' folder");
+  assert.deepStrictEqual(await byUrl(PING + "-2"), [], "not a book whose name only starts the same");
+  // ... or the list was read for that page (book), which a later reading that does not say it leaves as it was
+  const CULT = "https://novelcult.com/novels/soft-touch", cultKey = "novelcult.com/novels/soft-touch/chapters";
+  const cult = (n, more) => A.api("PUT", "/api/chapter-index", { key: cultKey, source: "novelcult.com", url: CULT + "/chapters", chapters: Array.from({ length: n }, (_, i) => [i + 1, "C" + (i + 1), CULT + "/chapters/" + (i + 1)]), ...more });
+  await cult(1);
+  assert.deepStrictEqual(await byUrl(CULT), [], "nothing says whose it is");
+  await cult(1, { book: CULT });
+  assert.deepStrictEqual(await byUrl(CULT), [cultKey], "read for the book's page");
+  await cult(2);
+  assert.deepStrictEqual(await byUrl(CULT), [cultKey], "still, after it was read again from a chapter");
+  const map = Object.fromEntries((await A.api("GET", "/api/chapter-index")).indexes.map((i) => [i.key, { url: i.url, book: i.book, chapters: i.chapters }]));
+  assert.deepStrictEqual([Share.indexKeysForUrl(map, PING), Share.indexKeysForUrl(map, CULT), Share.indexKeysForUrl(map, "https://www.69shuba.com/book/3903.htm")], [["novelping.com/book/just-became-a-nepotism-hire"], [cultKey], ["69shuba.com/txt/3903"]], "the site ties its lists to books the same way");
   await A.api("PUT", "/api/my-terms/abcd1", { from: ["Corey"], to: "Kory", keys: [G], novel: "Synthesis Wizard" });
   await A.api("PUT", "/api/term-notes", { source: "科雷", keys: [G], text: "the hero" });
   await A.api("PUT", "/api/settings", { termNotesAi: true });

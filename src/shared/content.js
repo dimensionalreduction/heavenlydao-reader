@@ -68,7 +68,7 @@
   // first, then the older list in site-selectors.js.
   function siteSelector(hostname) {
     if (typeof RawSources !== "undefined") {
-      const rule = RawSources.ruleFor("https://" + hostname + "/");
+      const rule = RawSources.ruleFor(location.protocol === "https:" ? location.href : "https://" + hostname + "/");
       if (rule && rule.selector) return rule.selector;
     }
     return (window.SITE_CONTENT_SELECTORS || {})[hostname];

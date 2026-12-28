@@ -89,7 +89,7 @@ var ProfileTranslate = (function () {
     const token = patron ? String(stored[TOKEN] || "") : "";
     const key = patron ? null : { base: pair.pay, key: (stored[KEYS] || {})[pair.pay] || "" };
     if (patron && !token) throw Object.assign(new Error("No sign-in for tickets in this browser: open the library here while signed in"), { status: 401, said: true });
-    if (key && !key.key && /openrouter\.ai|generativelanguage\.googleapis\.com/.test(key.base)) throw Object.assign(new Error("No key for " + hostOf(key.base) + " in this browser: add it in the library's Settings › Translation"), { status: 401, said: true });
+    if (key && !key.key && /openrouter\.ai|generativelanguage\.googleapis\.com/.test(key.base)) throw Object.assign(new Error("No key for " + hostOf(key.base) + " in this browser: add it in the library's Settings › Connect"), { status: 401, said: true });
     const text = String(job.text || "");
     const built = M.buildPrompt({ instruction: instruction || M.DEFAULT_PROMPT, language: geminiLanguageName(lang), text, glossary });
     const google = !!key && M.isGoogle(key.base);
@@ -220,7 +220,7 @@ var ProfileTranslate = (function () {
   // A question answered by the model of Tickets (as pageWithTickets), paid by payer(). -> { text, tickets } or { error }
   async function ask(prompt, maxTokens) {
     const way = await payer();
-    if (!way) return { error: "No key or tickets in this browser: add a key in the library's Settings › Translation, or open the library here while signed in" };
+    if (!way) return { error: "No key or tickets in this browser: add a key in the library's Settings › Connect, or open the library here while signed in" };
     const M = ProfileModel;
     const stored = await ext.storage.local.get([KEYS, TOKEN]);
     try {

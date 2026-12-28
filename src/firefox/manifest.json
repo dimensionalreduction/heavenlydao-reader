@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "heavenlydao.com Reader",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "browser_specific_settings": {
     "gecko": {
       "id": "reader@heavenlydao.com",
@@ -18,6 +18,7 @@
     "128": "icon-128.png"
   },
   "permissions": [
+    "scripting",
     "activeTab",
     "cookies",
     "storage",
@@ -56,6 +57,7 @@
       "comic-host.js",
       "site-access.js",
       "access-offer.js",
+      "import-open.js",
       "fish-speech.js",
       "p2p-core.js",
       "image-chapter.js",

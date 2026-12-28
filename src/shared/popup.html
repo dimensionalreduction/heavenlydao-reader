@@ -94,6 +94,7 @@
   .mk { font-weight: 700; margin-right: 5px; }
   .mk.ok { color: #3fb950; } .mk.no { color: #e5534b; }
   .acts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+  .acts > .whole, .acts > button:only-child { grid-column: 1 / -1; }
   .wide { width: 100%; margin-top: 10px; }
   .mini { display: flex; gap: 10px; align-items: center; margin-bottom: 10px; }
   .mini b { display: block; } .mini span { font-size: 12px; color: var(--muted); }
@@ -170,7 +171,7 @@
         <div class="acts"><button id="detectHaveBtn">✦ Detect with AI</button></div>
       </div>
       <div class="subtitle" id="detInfo"></div>
-      <div class="subtitle" id="geminiNote" hidden>No key or tickets: Detect finds the chapter list from the page alone (a key or tickets: Settings › Translation in your library)</div>
+      <div class="subtitle" id="geminiNote" hidden>No key or tickets: Detect finds the chapter list from the page alone (a key or tickets: Settings › Connect in your library)</div>
     </div>
     <div id="importView" hidden>
       <div class="label-row head"><div class="label" id="imHead">Importing</div><span class="pill ok" id="imInLib" hidden>In your library</span></div>
@@ -185,6 +186,18 @@
       <div class="label-row head" id="lsHead"><div class="label">Listen</div></div>
       <div id="lsBody"></div>
     </div>
+    <!-- the site's rule: picked on the page (calibrate.js), or someone else's pasted; the one saved here copied for them -->
+    <div class="acts">
+      <button id="calibrateBtn">⌖ Calibrate</button>
+      <button id="calPasteBtn">Paste calibration</button>
+      <button id="calCopyBtn" hidden>Copy calibration</button>
+      <button id="calBackBtn" hidden>Put mine back</button>
+    </div>
+    <div id="calPaste" hidden>
+      <textarea class="edit-input wide" id="calText" aria-label="Calibration" placeholder="Paste it here" spellcheck="false"></textarea>
+      <div class="acts"><button class="btn-primary" id="calSave" disabled>Save</button><button id="calCancel">Cancel</button></div>
+    </div>
+    <div class="subtitle" id="calSaid"></div>
     <div class="foot"><button class="linkish" id="siteRuleBtn">Site rule…</button></div>
   </div>
 
@@ -209,6 +222,7 @@
   <script src="image-chapter.js"></script>
   <script src="site-access.js"></script>
   <script src="user-rules.js"></script>
+  <script src="chapters.js"></script>
   <script src="book-capture.js"></script>
   <script src="wtr-terms.js"></script>
   <script src="pay.js"></script>

@@ -66,6 +66,20 @@ const links = UR.toRule(UR.validate({ host: "example.com", selector: "p", toc: {
 const link = (u) => ({ getAttribute: (k) => (k === "href" ? u : null) });
 assert.deepStrictEqual(Array.from(links.toc.pages({ querySelectorAll: () => [link("?page=2"), link("https://cdn.example.net/x")] }, "https://example.com/list")), ["https://example.com/list?page=2"], "links to the pages, on the site only");
 
+// a list whose pages are reached one at a time, by the link that says next (novelnice.com's /read/<book>/chapters, ?page=2&sort=asc ..., no bar of page numbers)
+const said = (u, text, more) => ({ textContent: text, className: (more && more.className) || "", getAttribute: (k) => (k === "href" ? u : more && more[k] !== undefined ? more[k] : null) });
+let vn = UR.validate({ host: "example.com", selector: "p", toc: { list: "ul.ch a", pages: { kind: "next", selector: "div.pager a" } } });
+assert.ok(vn.ok, JSON.stringify(vn.errors));
+assert.deepStrictEqual(vn.spec.toc.pages, { kind: "next", selector: "div.pager a" }, "the kind is kept");
+const chained = UR.toRule(vn.spec);
+assert.ok(chained.toc.windowed && chained.toc.chain, "the reader follows it from page to page");
+const box = (els) => ({ querySelectorAll: () => els });
+assert.deepStrictEqual(Array.from(chained.toc.pages(box([said("?page=1&sort=asc", "Previous"), said("?page=3&sort=asc", "Next")]), "https://example.com/read/x/chapters?page=2&sort=asc")), ["https://example.com/read/x/chapters?page=3&sort=asc"], "of the box's links, the one that says next, not previous");
+assert.deepStrictEqual(Array.from(chained.toc.pages(box([said("?page=4", "", { rel: "next" })]), "https://example.com/l")), ["https://example.com/l?page=4"], "(or says it in its rel)");
+assert.deepStrictEqual(Array.from(chained.toc.pages(box([said("?page=14", "Previous")]), "https://example.com/l?page=15")), [], "the last page names none");
+assert.deepStrictEqual(Array.from(chained.toc.pages(box([said("https://other.example.org/l?page=2", "Next")]), "https://example.com/l")), [], "another site's is none");
+assert.strictEqual(UR.nextPageIn([said("/b", "Back"), said("javascript:void(0)", "Next"), said("/n", "Next ›")], "https://example.com/l"), "https://example.com/n", "a link that goes nowhere is skipped");
+
 // a book of one chapter, a picture on each of its pages (a gallery: nhentai.net/g/<id>/ and /g/<id>/1/ ... ): no list of links, no order, no list pages
 v = UR.validate({ host: "example.com", images: "#image-container > a > img", toc: { gallery: "#thumbnail-container a[href]", list: "ul a", reverse: true, titleDrop: ".x", pages: { kind: "numbered", selector: ".pg a" }, listUrl: { match: "^https://(?:www\\.)?example\\.com/g/([^/?#]+)(?:[/?#]|$)", to: "https://example.com/g/$1/" } } });
 assert.ok(v.ok, JSON.stringify(v.errors));
@@ -272,6 +286,85 @@ assert.deepStrictEqual(UR.bookTable({ "example.com": { spec: { ...good, book: { 
   await UR.start(null);
   assert.ok(RS.ruleFor("https://example.com/a"), "rules handed over in window.__USER_RULES__");
   delete globalThis.__USER_RULES__;
+  UR.apply({});
+
+  // ---- a site with more than one kind of book (sections) ----
+  const comics = { host: "two.example", under: ["/comics/"], images: ".strip img", toc: { list: ".eps a" }, book: { title: "h1" } };
+  const novels = { host: "two.example", under: ["/novels/", "/read/"], selector: ".story", toc: { list: ".toc a" }, book: { title: "h2" } };
+  const two = UR.withPart(comics, novels);
+  assert.deepStrictEqual(two, { ...comics, sections: [{ selector: ".story", toc: { list: ".toc a" }, book: { title: "h2" }, under: ["/novels/", "/read/"] }] });
+  assert.deepStrictEqual([UR.partAt(two, "https://two.example/novels/x").selector, UR.partAt(two, "https://two.example/read/x/1").host, UR.partAt(two, "https://two.example/comics/novels/").images], [".story", "two.example", ".strip img"], "by the folder an address starts with");
+  const checked = UR.validate(two, null);
+  assert.ok(checked.ok, JSON.stringify(checked.errors));
+  assert.deepStrictEqual(checked.spec.sections[0].under, ["/novels/", "/read/"]);
+  assert.strictEqual(UR.validate({ ...two, sections: [{ under: ["/novels/"], selector: ".x".repeat(300) }] }, null).ok, false, "a section is checked as a rule is");
+  assert.strictEqual(UR.validate({ ...two, sections: [{ under: ["novels", "/a?b/"], selector: ".x" }] }, null).spec.sections, undefined, "one with no folder is none");
+  UR.apply({ "two.example": { spec: two, enabled: true } });
+  assert.deepStrictEqual(["/comics/a", "/novels/a", "/read/a/1", "/"].map((p) => { const r = RS.ruleFor("https://two.example" + p); return r.images || r.selector; }), [".strip img", ".story", ".story", ".strip img"], "the engine uses the part an address is in");
+  const saved2 = { "two.example": { spec: two, enabled: true } };
+  assert.deepStrictEqual([UR.bookAt(saved2, "https://two.example/novels/a").book.title, UR.bookAt(saved2, "https://www.two.example/comics/a").book.title, UR.bookAt(saved2, "https://three.example/")], ["h2", "h1", null]);
+  const changed = UR.withDetected(saved2, "two.example", { book: { title: "h2.name" } }, 1, "https://two.example/novels/a")["two.example"].spec;
+  assert.deepStrictEqual([changed.book.title, changed.sections[0].book.title, changed.images], ["h1", "h2.name", ".strip img"], "Detect on a novel's page sets the novels' part");
+  assert.strictEqual(saved2["two.example"].spec.sections[0].book.title, "h2", "(the rules given are not changed)");
+  // handed over whole, without what is no data in a section either
+  const pasted = UR.readShared(UR.shareText({ ...two, sections: [{ ...two.sections[0], script: "alert(1)" }] }));
+  assert.ok(pasted.ok);
+  assert.deepStrictEqual([pasted.spec.sections[0].selector, pasted.raw.sections[0].script], [".story", undefined]);
+  assert.ok(/\/novels\/ \/read\/ \(title, chapter list, chapter text\)/.test(UR.holds(pasted.spec)), UR.holds(pasted.spec));
+  // one part made the whole site's: a section with a folder of it goes, others stay
+  const again = UR.withPart(two, { ...comics, images: ".new img" }, true);
+  assert.deepStrictEqual([again.images, again.sections.length], [".new img", 1]);
+  assert.strictEqual(UR.withPart(two, novels, true).sections, undefined);
+  // ---- a chapter's name made of two fields of the data ----
+  const twofold = UR.validate({ host: "two.example", selector: ".text", toc: { json: { items: "chapters", title: "{title} {more.name}", link: "https://two.example/{slug}" }, listUrl: { match: "^https://two\\.example/([^/]+)", to: "https://two.example/api/$1" } } }, null);
+  assert.ok(twofold.ok, JSON.stringify(twofold.errors));
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(UR.dataChapters(JSON.stringify({ chapters: [{ title: "Chapter 1", more: { name: "Salt" }, slug: "a" }, { title: "Chapter 2", slug: "b" }] }), "https://two.example/api/x", twofold.spec.toc.json, "", "two.example"))).map((c) => c.title), ["Chapter 1 Salt", "Chapter 2"]);
+  assert.strictEqual(UR.validate({ host: "two.example", selector: ".text", toc: { json: { title: "{ti tle}", link: "https://two.example/{slug}" }, listUrl: { match: "^https://two\\.example/([^/]+)", to: "https://two.example/api/$1" } } }, null).ok, false);
+
+  // ---- a list that is data in its page (toc.json.script) ----
+  const plain = (x) => JSON.parse(JSON.stringify(x));
+  const inPage = '<script src="/a.js"></script><script>var x=1;window.__DATA__ = {"pages_count":7,"chapters":[{"id":5,"title":"One \\"1\\" {","link":"/b/5"},{"id":6,"title":"Two","link":"/b/6"}]};foo()</script>' +
+    '<script type="application/json" id="__NUXT_DATA__">[["ShallowReactive",1],{"data":2,"at":9},{"book-88":3},{"items":4},[5,6],{"id":7,"title":8},{"id":10,"title":11},41,"First",["Date","2025-01-01"],42,"Second"]</script>';
+  assert.deepStrictEqual(plain(UR.pageData(inPage)).map((x) => x.name), ["__DATA__", "__NUXT_DATA__"]);
+  assert.strictEqual(UR.pageData(inPage, "__DATA__")[0].data.chapters[0].title, 'One "1" {');
+  assert.deepStrictEqual(plain(UR.pageData(inPage, "__NUXT_DATA__")[0].data), { data: { "book-88": { items: [{ id: 41, title: "First" }, { id: 42, title: "Second" }] } }, at: "2025-01-01" });
+  const packed = UR.validate({ host: "stories.example", selector: ".text", toc: { json: { script: "__NUXT_DATA__", items: "data.*.items", title: "title", link: "https://stories.example/$1/{id}" }, listUrl: { match: "^https://stories\\.example/([^/]+)", to: "https://stories.example/$1" }, pages: { kind: "counted", url: "?p={n}" } } }, null);
+  assert.ok(packed.ok, JSON.stringify(packed.errors));
+  const packedRule = UR.toRule(packed.spec, null);
+  assert.deepStrictEqual(plain(packedRule.toc.list(null, "https://stories.example/salt", inPage)), [{ title: "First", url: "https://stories.example/salt/41" }, { title: "Second", url: "https://stories.example/salt/42" }]);
+  assert.deepStrictEqual([packedRule.toc.data, plain(packedRule.toc.pages(null, "https://stories.example/salt", ""))], [undefined, ["https://stories.example/salt?p=2"]], "its other pages are the page's own");
+  assert.strictEqual(UR.validate({ host: "stories.example", selector: ".text", toc: { json: { items: "a", title: "title", link: "https://stories.example/{id}" } } }, null).ok, false, "(data with an address of its own needs it said)");
+
+  // ---- a list that is a menu (toc.option): the address its script makes, the book's own parts as groups ----
+  const option = UR.optionRule("/s/1305/{value}/The-Lamp", "https://www.stories.example/s/1305/1/The-Lamp");
+  assert.deepStrictEqual(option, { match: "^https://(?:www\\.)?stories\\.example/s/([^/?#]+)/[^/?#]+/([^/?#]+)", to: "https://www.stories.example/s/$1/{value}/$2" });
+  assert.deepStrictEqual(UR.optionRule("?ch={value}", "https://stories.example/tale-of-two/").to, "https://stories.example/$1/?ch={value}");
+  assert.strictEqual(UR.optionRule("https://elsewhere.example/{value}", "https://stories.example/a/"), null);
+  const opt = (value) => ({ tagName: "OPTION", getAttribute: (k) => (k === "value" ? value : null) });
+  assert.strictEqual(UR.leadsTo(opt("4"), "https://www.stories.example/s/77/2/Tin-Whistle", option), "https://www.stories.example/s/77/4/Tin-Whistle", "another book's");
+  assert.strictEqual(UR.leadsTo(opt("/c/9.html"), "https://stories.example/b", null), "/c/9.html", "(an option that is an address)");
+  assert.strictEqual(UR.leadsTo(opt("4"), "https://stories.example/about", option), "", "(not a book's page)");
+  const menued = UR.validate({ host: "stories.example", selector: ".text", toc: { list: "#chaps option", option } }, null);
+  assert.deepStrictEqual([menued.ok, menued.spec.toc.option], [true, option]);
+  assert.strictEqual(UR.validate({ host: "stories.example", selector: ".text", toc: { list: "#chaps option", option: { match: option.match, to: "https://elsewhere.example/{value}" } } }, null).ok, false, "on the site only");
+  // ---- rows that are no links (toc.rows): the rule from where two of them led ----
+  const hill = "https://stories.example/novel/hill";
+  const from = (...went) => UR.rowRule(went.map(([url, fields]) => ({ url: "https://stories.example" + url, fields })), hill);
+  assert.deepStrictEqual(plain(from(["/novel/hill/7013", { "@data-id": "7013", n: "1" }], ["/novel/hill/7020", { "@data-id": "7020", n: "2" }])), { match: "^https://(?:www\\.)?stories\\.example/novel/([^/?#]+)", to: "https://stories.example/novel/$1/{@data-id}" });
+  assert.strictEqual(from(["/read/71/7013-the-door", { "c.id": "7013", "c.book": "71", "c.slug": "the-door" }], ["/read/71/7020-salt", { "c.id": "7020", "c.book": "71", "c.slug": "salt" }]).to, "https://stories.example/read/{c.book}/{c.id}-{c.slug}", "the book's number, which its page does not say, from the rows");
+  assert.strictEqual(from(["/x/1", { url: "/x/1" }], ["/x/2", { url: "/x/2" }]).to, "{url}", "a field that is the address");
+  assert.strictEqual(from(["/novel/hill/chapter-1", { number: "1" }], ["/novel/hill/chapter-21", { number: "21" }]).to, "https://stories.example/novel/$1/chapter-{number}");
+  assert.strictEqual(from(["/read?b=71&c=9", { id: "9", book: "71" }], ["/read?b=71&c=12", { id: "12", book: "71" }]).to, "https://stories.example/read?b={book}&c={id}");
+  assert.strictEqual(from(["/x/zz", { id: "1" }], ["/x/yy", { id: "2" }]), null, "(nothing the rows have)");
+  assert.strictEqual(from(["/login", { id: "1" }], ["/login", { id: "2" }]), null, "(both to the same page)");
+  assert.strictEqual(UR.rowRule([{ url: "https://elsewhere.example/1", fields: { id: "1" } }, { url: "https://elsewhere.example/2", fields: { id: "2" } }], hill), null, "(another site)");
+  const rows = { match: "^https://stories\\.example/novel/([^/?#]+)", to: "https://stories.example/novel/$1/{id}" };
+  const rowed = UR.validate({ host: "stories.example", selector: ".text", toc: { list: ".ep", shown: true, rows } }, null);
+  assert.deepStrictEqual([rowed.ok, rowed.spec.toc.rows, UR.toRule(rowed.spec, null).toc.shown.rows], [true, rows, rows]);
+  assert.strictEqual(UR.validate({ host: "stories.example", selector: ".text", toc: { list: ".ep", rows } }, null).spec.toc.rows, undefined, "(only as shown)");
+  assert.strictEqual(UR.validate({ host: "stories.example", selector: ".text", toc: { list: ".ep", shown: true, rows: { match: rows.match, to: "https://elsewhere.example/{id}" } } }, null).ok, false);
+  const row = (at) => ({ tagName: "DIV", getAttribute: (k) => (k === "data-p2pread-href" ? at : null) });
+  assert.strictEqual(UR.leadsTo(row("https://stories.example/novel/hill/7"), hill, null), "https://stories.example/novel/hill/7");
   UR.apply({});
   console.log("OK — user-rules checks passed");
 })().catch((e) => { console.error(e); process.exit(1); });
