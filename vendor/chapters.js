@@ -139,7 +139,7 @@
       indexedOnly: vs.every((v) => v.indexedOnly), // known from a site's chapter list, but nobody has translated it yet
       key: pick.key, // what opens when the row is clicked: the preferred source's copy, or any copy you have
       source: pick.source,
-      haveRaw: !!originals && vs.every((v) => v.indexedOnly) && originals.has(vs[0].key + ORIGINAL),
+      haveRaw: !!originals && !vs.some((v) => v.have) && originals.has(vs[0].key + ORIGINAL), // (also of one the library lists as translated, when that text is nowhere any more)
       pictures: !!pictures && vs.every((v) => v.indexedOnly) && pictures.has(vs[0].key + ORIGINAL), // the chapter is pictures and they are here
       rawKey: vs.every((v) => v.indexedOnly) ? vs[0].key + ORIGINAL : null, // where this chapter's original text lives, if nobody translated it
       savedAt: Math.max(0, ...vs.map((v) => v.savedAt), (pictures && vs.every((v) => v.indexedOnly) && pictures.get(vs[0].key + ORIGINAL)) || 0)

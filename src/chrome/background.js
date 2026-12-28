@@ -1,4 +1,4 @@
-importScripts("pay.js", "p2p-core.js", "term-match.js", "google-chapter.js", "gemini.js", "site-matches.js", "site-access.js", "referer.js", "image-chapter.js", "picture-limit.js", "access-offer.js", "import-open.js", "fish-speech.js", "glossary-server.js", "wtr-terms.js", "base-glossary.js", "term-pool.js", "pool-hints.js", "pool-share.js", "raw-sources.js", "user-rules.js", "term-notes.js", "profile-model.js", "profile-translate.js", "lang-detect.js", "original-translate.js", "watcher.js", "book-visit.js", "notice-bg.js", "translate-ahead.js");
+importScripts("pay.js", "p2p-core.js", "term-match.js", "google-chapter.js", "gemini.js", "site-matches.js", "site-access.js", "start-when-allowed.js", "referer.js", "image-chapter.js", "picture-limit.js", "access-offer.js", "import-open.js", "fish-speech.js", "glossary-server.js", "wtr-terms.js", "base-glossary.js", "term-pool.js", "pool-hints.js", "pool-share.js", "raw-sources.js", "user-rules.js", "term-notes.js", "profile-model.js", "profile-translate.js", "lang-detect.js", "original-translate.js", "watcher.js", "book-visit.js", "notice-bg.js", "translate-ahead.js");
 UserRules.start(chrome); // the rules the person added: read from storage here, handed to the offscreen document below
 
 const RAW_TEXT_VAR_CANDIDATES = ["txt_content"];
@@ -302,6 +302,11 @@ function handleMessage(message, sender, sendResponse) {
     listGeminiModels().then((models) => sendResponse({ models }));
     return true;
   }
+  // the popup asks the browser for the site, and may be gone at the answer: what to start then (start-when-allowed.js)
+  if (/^start:/.test(message.type) && ownPage(sender)) {
+    const answer = startWhenAllowed.answer(message);
+    if (answer) { answer.then(sendResponse); return true; }
+  }
   if (message.type === "calibrate:start" && ownPage(sender)) {
     startCalibrate(Number(message.tabId), message.mode).then(() => sendResponse({ ok: true }), (e) => sendResponse({ error: e.message }));
     return true;
@@ -358,6 +363,18 @@ const startCalibrate = (tabId, mode) => chrome.storage.local.set({ calibrateTab:
 // Detect with AI (book-detect.js) in that tab: { local (no Gemini: the page is only looked at), book (Import to library's: a page shown as a book's), hasList (the site has a list rule) }
 const startDetect = (tabId, o) => chrome.scripting.executeScript({ target: { tabId }, func: (local, book, hasList) => { window.__P2PREAD_DETECT_LOCAL = !!local; window.__P2PREAD_DETECT_BOOK = !!book; window.__P2PREAD_DETECT_HAS_LIST = !!hasList; }, args: [!!o.local, !!o.book, !!o.hasList] })
   .then(() => chrome.scripting.executeScript({ target: { tabId }, files: ["user-rules.js", "book-detect.js"] }));
+// What was pressed in the popup on a site the browser asks about first: done here at the answer, or by the popup opened again, as the question closes it
+// (the question may still be closing, and its window not in front yet: tried for three seconds. One that is still open goes on itself)
+async function reopenPopup(tabId) {
+  const { windowId } = await chrome.tabs.get(tabId);
+  for (let i = 0; i < 12; i++) {
+    if (!(await chrome.storage.local.get(StartWhenAllowed.KEY))[StartWhenAllowed.KEY]) return;
+    const open = chrome.runtime.getContexts ? (await chrome.runtime.getContexts({ contextTypes: ["POPUP"] })).length : 0;
+    if (!open && (await chrome.action.openPopup({ windowId }).then(() => true, () => false))) return;
+    await new Promise((ok) => setTimeout(ok, 250));
+  }
+}
+const startWhenAllowed = StartWhenAllowed.create(chrome, (m) => (m.type === "calibrate:start" ? startCalibrate(Number(m.tabId), m.mode) : m.type === "tab:reload" ? chrome.tabs.reload(Number(m.tabId)) : startDetect(Number(m.tabId), m)), { reopen: reopenPopup });
 // (as soon as the page can be read, not when the last of its pictures and ads is there: mangakatana.com's chapters were still loading after 45 seconds. A page says
 // "loading", its address and its title before it is "complete"; one that has the steps already is left alone)
 chrome.tabs.onUpdated.addListener((tabId, info) => {

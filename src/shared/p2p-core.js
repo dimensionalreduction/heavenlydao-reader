@@ -470,6 +470,7 @@
             model: m.model || null,
             size: Number(m.size) || 0
           };
+          directAsked.delete(m.key); // (asked for a moment ago, it was the version before: this one is asked for now, not at the next retry two minutes later)
           changed.push(m.key);
           if (!onDemand || wanted.has(m.key)) enqueueFetch(m.key);
         }

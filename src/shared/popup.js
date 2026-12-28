@@ -122,6 +122,31 @@
   let keyHere = false; // (known before a click: the browser's question below has to come first in it)
   const showKeyNote = async () => { keyHere = await hasGeminiKey(); $("geminiNote").hidden = keyHere; };
   showKeyNote();
+  // What a press does on a site the browser asks about first. Its question closes the popup in Chrome: the background is told what was pressed before it, and does it at the
+  // answer, or opens the popup again to go on (start-when-allowed.js). Asked before anything is waited for: Firefox asks only straight from the click (after an await
+  // it refuses, even a site already allowed).
+  const toBackground = (message) => Promise.resolve(ext.runtime.sendMessage(message)).catch((e) => ({ error: e.message }));
+  // (opened by itself after the answer, or by the person: what was pressed before, to go on with; one pressed for Calibrate or Detect is over)
+  const pressedBefore = toBackground({ type: "start:resume", tabId: tab && tab.id });
+  // Something the background starts (Calibrate, Detect with AI, the page loaded again) -> { ok }, { error }, or { refused }
+  const startOnPage = async (what, pattern = "https://*." + hostname + "/*") => {
+    const start = { ...what, tabId: tab.id, url: tab.url };
+    if (SiteAccess.ALWAYS.test(hostname)) return toBackground(start); // (this computer's sites need no question)
+    const told = toBackground({ type: "start:ask", patterns: [pattern], start });
+    const granted = await SiteAccess.request([pattern], ext);
+    const noted = await told;
+    if (!granted) { await toBackground({ type: "start:drop" }); return { refused: true }; }
+    return noted && noted.error ? noted : toBackground({ type: "start:go" });
+  };
+  // Something the popup does itself, `press` saying what (goOn, at the end of this file) -> whether the sites are allowed, where the popup is still there for the answer
+  const askFor = async (patterns, press) => {
+    const told = toBackground({ type: "start:ask", patterns, start: { type: "popup:go", tabId: tab.id, url: tab.url, press } });
+    const granted = await SiteAccess.request(patterns, ext);
+    await told;
+    await toBackground({ type: "start:drop" });
+    return granted;
+  };
+
   ext.storage.onChanged.addListener((changes, area) => { if (area === "local" && (changes.profileKeys || changes.geminiApiKey || changes.playgroundToken)) showKeyNote(); });
   // Detect with AI (a book's page, new or already in the library). With no Gemini key it is not refused: the chapter list is found by looking at the page (book-detect.js
   // guessPicks), which is what a book that was imported with no list needs.
@@ -130,18 +155,10 @@
     $("detInfo").textContent = local ? "Detecting with no key or tickets: looking for the chapter list and the details…" : "Detecting…";
     $("detectBtn").disabled = true;
     $("detectHaveBtn").disabled = true;
-    // what is found is saved as this site's rule, and a rule does nothing until the browser lets the extension read the site. Asked first, before anything
-    // is waited for: Firefox asks only straight from the click (after an await it refuses, even a site already allowed).
-    const granted = SiteAccess.ALWAYS.test(hostname) ? true : await ext.permissions.request({ origins: ["https://*." + hostname + "/*"] }).catch(() => false); // (this computer's sites need no question)
-    if (!granted) {
-      $("detInfo").textContent = "Not run: the browser did not give permission to read " + hostname + ", and what is found there would not be used.";
-      $("detectBtn").disabled = false;
-      $("detectHaveBtn").disabled = false;
-      return;
-    }
-    const r = await ext.runtime.sendMessage({ type: "startDetect", tabId: tab.id, local, hasList: !!(rule && rule.toc) }).catch((err) => ({ error: err.message })); // (hasList: the site has a chapter list rule already, built in or saved)
-    if (r && r.error) {
-      $("detInfo").textContent = "Not run: " + r.error;
+    // what is found is saved as this site's rule, and a rule does nothing until the browser lets the extension read the site: asked first (startOnPage)
+    const r = await startOnPage({ type: "startDetect", local, hasList: !!(rule && rule.toc) }); // (hasList: the site has a chapter list rule already, built in or saved)
+    if (r && (r.refused || r.error)) {
+      $("detInfo").textContent = "Not run: " + (r.refused ? "the browser did not give permission to read " + hostname + ", and what is found there would not be used." : r.error);
       $("detectBtn").disabled = false;
       $("detectHaveBtn").disabled = false;
       return;
@@ -171,9 +188,11 @@
       const allow = Object.assign(document.createElement("button"), { className: "btn-primary", textContent: "Allow" });
       allow.onclick = async () => {
         allow.disabled = true;
-        const given = await SiteAccess.request([pattern], ext);
-        // allowed: the page is loaded again, so the extension's part of it runs there (the page was opened, and the popup read it, without it); the popup closes with it
-        if (given && onPage) { await ext.tabs.reload(tab.id).catch(() => {}); window.close(); return; }
+        // the page's site, allowed: the page is loaded again, so the extension's part of it runs there (the page was opened, and the popup read it, without it); the
+        // popup closes with it
+        if (onPage && SiteAccess.covered([pattern], "https://" + new URL(tab.url).hostname + "/")) {
+          if (!(await startOnPage({ type: "tab:reload" }, pattern)).refused) { window.close(); return; }
+        } else await SiteAccess.request([pattern], ext);
         renderAccess();
         allow.disabled = false;
       };
@@ -303,14 +322,12 @@
   }
 
   // Calibrate (calibrate.js): the site's rule picked step by step on the page, each pick tried on the page as downloaded. A chapter's page starts at its text.
-  // The site is asked for first, straight from the click (Firefox refuses after an await): the wizard downloads the page, and goes on on the site's other pages.
+  // The site is asked for first (startOnPage): the wizard downloads the page, and goes on on the site's other pages.
   $("calibrateBtn").onclick = async () => {
-    const granted = SiteAccess.ALWAYS.test(hostname) ? true : await ext.permissions.request({ origins: ["https://*." + hostname + "/*"] }).catch(() => false);
-    if (!granted) return;
-    const mode = $("chapterView").hidden ? "book" : "chapter";
-    const r = await ext.runtime.sendMessage({ type: "calibrate:start", tabId: tab.id, mode }).catch((e) => ({ error: e.message }));
-    if (r && r.error) {
-      $("detInfo").textContent = "Not started: " + r.error;
+    $("calSaid").textContent = "";
+    const r = await startOnPage({ type: "calibrate:start", mode: $("chapterView").hidden ? "book" : "chapter" });
+    if (r && (r.refused || r.error)) {
+      $("calSaid").textContent = "Not started: " + (r.refused ? hostname + " is not allowed" : r.error);
       return;
     }
     window.close();
@@ -611,7 +628,7 @@
     $("bookView").hidden = kind !== "book";
     $("importView").hidden = true;
     $("chapterView").hidden = kind === "book";
-    if (kind === "book") drawBook(); else drawChapter();
+    return kind === "book" ? drawBook() : drawChapter(); // (a chapter's: what a press there does, for goOn)
   };
   for (const b of kindSeg.querySelectorAll("button")) b.onclick = () => showKind(b.dataset.kind);
 
@@ -637,9 +654,12 @@
   // (as book-capture.js names it: its site and path, and the query's book number when the path has none; a site novel by its id, as its capture saves it)
   const bookIdOf = (url) => { const w = new URL(url).hostname === "wtr-lab.com" && WtrTerms.parseWtrUrl(url); return w ? "wtr-lab:" + w.rawId : BookCapture.bookIdOf(url); };
   // The browser's question for a site, asked straight from the click (Firefox asks only then); a site allowed already goes on at once, whatever the question does
-  const allowedNow = (url) => {
-    const asked = SiteAccess.request([SiteAccess.patternOf(url)], ext);
-    return Promise.race([asked, SiteAccess.has(url, ext).then((h) => h || asked)]).catch(() => false);
+  const allowedNow = async (url, press) => {
+    if (SiteAccess.ALWAYS.test(new URL(url).hostname)) return true;
+    const asked = askFor([SiteAccess.patternOf(url)], press);
+    if (!(await SiteAccess.has(url, ext))) return asked;
+    await toBackground({ type: "start:drop" }); // (it goes on here, now)
+    return true;
   };
   const inLibrary = async (url) => { const r = await libCall("api", "GET", "/api/novels?fields=card&ids=" + encodeURIComponent(bookIdOf(url))).catch(() => null); return ((r && r.novels) || [])[0] || null; };
   // the book's chapter list as the library read it (from its list page, or another page of the same book), or null
@@ -708,10 +728,10 @@
     document.dispatchEvent(new CustomEvent("popup:book", { detail: { tabId: tab.id, url: pageUrl, found, have: have || null, comic: pictureBook } }));
   }
   // Refresh details (the book's page read again) or Refresh chapters (its list read again), as the library's own buttons ask
-  async function refresh(kind, url, title) {
+  async function refresh(kind, url, title, goingOn) {
     const btn = $(kind === "details" ? "detailsBtn" : "chaptersBtn"), note = $("detInfo");
     btn.disabled = true;
-    const asked = allowedNow(url);
+    const asked = goingOn || allowedNow(url, { do: "refresh", args: [kind, url, title] });
     try {
       if (!(await asked)) throw new Error(new URL(url).hostname + " is not allowed");
       note.textContent = kind === "details" ? "Reading the book's page…" : "Reading the chapter list…";
@@ -752,8 +772,8 @@
   }
   // Import to library: the library's From a link window over this page's address (openImportWindow); where the site has no such window, or can't read this page's
   // list, the book recorded from this tab (book-capture.js, the person said it is a book's page), then its chapter list read into the library
-  async function importBook() {
-    const asked = allowedNow(tab.url);
+  async function importBook(goingOn) {
+    const asked = goingOn || allowedNow(tab.url, { do: "import" });
     $("bookView").hidden = true;
     kindSeg.hidden = true;
     $("importView").hidden = false;
@@ -829,6 +849,7 @@
   const TICKET_USD = 0.0005, COMIC_USD_A_PICTURE = 0.012, COMIC_READ_USD_A_PICTURE = 0.003; // (the second: reading alone, when no model draws: Lettered here first)
   const mk = (tag, props, ...kids) => { const n = Object.assign(document.createElement(tag), props || {}); n.append(...kids); return n; };
   let chapterStatus = null;
+  let saidNo = false; // (the browser's question for this site, asked for Translate ahead, was answered No)
   async function drawChapter() {
     chTitleEl.textContent = pageTitleEl.textContent;
     $("chWhat").textContent = comic ? "🖼 " + found.pictures.length + (found.pictures.length === 1 ? " picture" : " pictures") : "≡ Text · " + found.words.toLocaleString() + (found.words === 1 ? " word" : " words");
@@ -911,18 +932,21 @@
     // Translate ahead: the switch (text and pictures). On, it starts with the first Translate (or now, when this page is translated already); off, it stops in every tab
     const textPay = () => pay;
     const startAhead = () => ext.runtime.sendMessage(comic ? { type: "ahead:start", tabId: tab.id, kind: "pictures", pay, images: sel.images } : { type: "ahead:start", tabId: tab.id, kind: "text", pay: textPay() }).catch(() => {});
+    const aheadNow = async () => {
+      const translated = comic ? !!(comicState && comicState.step === "done") : await runInTab(null, () => !!window.__P2PREAD_TRANSLATED__).catch(() => false);
+      if (translated) startAhead();
+    };
     const pagePattern = () => (SiteAccess.ALWAYS.test(hostname) ? "" : SiteAccess.patternOf(tab.url)); // (the next pages are this site's: the tab is followed to them)
     const aheadRow = () => {
       const box = mk("input", { type: "checkbox", id: "aheadBox", checked: aheadOn });
       box.onchange = async () => {
         aheadOn = box.checked;
         // (asked first, from the click itself: Firefox asks only then)
-        const asked = aheadOn && pagePattern() ? SiteAccess.request([pagePattern()], ext).catch(() => false) : null;
+        const asked = aheadOn && pagePattern() ? askFor([pagePattern()], { do: "ahead", kind: comic ? "pictures" : "text" }) : null;
         ext.storage.local.set({ translateAhead: aheadOn });
         if (!aheadOn) { ext.runtime.sendMessage({ type: "ahead:stop" }).catch(() => {}); return; }
         await asked;
-        const translated = comic ? !!(comicState && comicState.step === "done") : await runInTab(null, () => !!window.__P2PREAD_TRANSLATED__).catch(() => false);
-        if (translated) startAhead();
+        aheadNow();
       };
       box.style.cssText = "width:auto;margin:0;accent-color:var(--accent)";
       const row = mk("label", { className: "row" }, mk("span", { className: "k" }, "Translate ahead", mk("small", { textContent: "Next 2 pages" })), box);
@@ -1135,10 +1159,13 @@
       await runInTab(["comic-page.js"], () => true).catch(() => {});
     }
     // fresh: Translate again (the pictures made again, not the ones made ahead or before)
-    async function translate(fresh) {
+    async function translate(fresh, goingOn) {
+      const press = { do: "translate", kind: comic ? "pictures" : "text", fresh: !!fresh };
+      // (Translate ahead: the browser is asked for this site too, the tab being followed to its next pages; not again after No, or Translate would only ever ask)
+      const forAhead = aheadOn && !saidNo ? pagePattern() : "";
       if (!comic) {
-        // (Translate ahead: the browser is asked for this site first, while the press still counts: the tab is followed to its next pages)
-        if (aheadOn && pagePattern()) await SiteAccess.request([pagePattern()], ext).catch(() => false);
+        // (asked first, while the press still counts)
+        if (forAhead && !goingOn) await askFor([forAhead], press);
         // the page's own translator (content.js), keeping nothing, with the same pill in the page as a comic's (comic-page.js, put in first); the popup stays and follows it
         await pageScript(null);
         textState = { step: "finding", words: found.words };
@@ -1156,8 +1183,8 @@
       // The pictures are often kept on another host than the page (a picture server): the browser has to let the extension read each one. Asked first, while the
       // press still counts (one question for all of them; hosts already allowed are not asked about). Translate ahead: this site's too.
       const wanted = [...new Set(found.pictures.filter((u) => { try { return !SiteAccess.ALWAYS.test(new URL(u).hostname); } catch (e) { return false; } }).map((u) => SiteAccess.patternOf(u)).filter(Boolean))];
-      const asking = aheadOn && pagePattern() && !wanted.includes(pagePattern()) ? wanted.concat(pagePattern()) : wanted;
-      if (asking.length && !(await SiteAccess.request(asking, ext))) {
+      const asking = forAhead && !wanted.includes(forAhead) ? wanted.concat(forAhead) : wanted;
+      if (asking.length && !goingOn && !(await askFor(asking, press))) {
         // (refused: the pictures may be allowed from before all the same)
         const allowed = (await Promise.all(found.pictures.map((u) => SiteAccess.has(u, ext)))).every(Boolean);
         if (!allowed) {
@@ -1180,7 +1207,7 @@
     chapterStatus = (m, sender) => {
       if (m && m.type === "text:status" && !comic && sender && sender.tab && sender.tab.id === tab.id) { textState = m; paint(); return; }
       if (m && m.type === "listen:status" && !comic && sender && sender.tab && sender.tab.id === tab.id) { listenNow = { state: m.state || "", error: m.error || "" }; paint(); return; }
-      if (!m || m.type !== "comic:status" || m.tabId !== tab.id) return;
+      if (!m || m.type !== "comic:status" || m.tabId !== tab.id || !comic) return; // (a text's page: the comic is one the tab has gone on from, its translation still running)
       comicState = m;
       paint();
     };
@@ -1200,7 +1227,18 @@
     // (Listen still going in the page: its Stop)
     if (!comic) listenNow = (await runInTab(null, () => (window.__p2preadComicPage && window.__p2preadComicPage.listening ? window.__p2preadComicPage.listening() : null)).catch(() => null)) || listenNow;
     paint();
+    return { translate, aheadNow };
   }
 
-  showKind(looksChapter ? (comic ? "pictures" : "text") : "book");
+  // What was pressed before the browser's question closed the popup (askFor), the site allowed since: gone on with now, on the same page. Not allowed: nothing is done by
+  // itself, and Translate doesn't ask again for this page
+  const before = await pressedBefore;
+  const press = before && before.start && before.start.url === tab.url ? before.start.press : null;
+  saidNo = !!(before && before.refused && before.refused.press.do === "translate" && before.refused.url === tab.url);
+  const view = await showKind(!press ? (looksChapter ? (comic ? "pictures" : "text") : "book") : press.kind || "book");
+  if (!press) return;
+  if (press.do === "import") importBook(true);
+  if (press.do === "refresh") refresh(...press.args, true);
+  if (press.do === "translate") view.translate(press.fresh, true);
+  if (press.do === "ahead") view.aheadNow();
 })();

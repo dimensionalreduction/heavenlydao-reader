@@ -68,6 +68,19 @@ function link(x, y, opts = { trusted: true }) {
   await waitFor(async () => adB.store.has(key2), "B to pull live-published chapter 2");
   assert.strictEqual(adB.store.get(key2).translated, e2.translated);
 
+  // A chapter listed whose text is gone: asked for, nobody has it. Its text made again a moment later is asked for at once (the 5 seconds between two asks are for the
+  // same version; the new one waited for the next retry, two minutes later).
+  const lostKey = "translation:https://example.com/book/3.html";
+  await A.onLocalSave(lostKey, { ...e2, savedAt: 3000, pageTitle: "Ch 3" });
+  await waitFor(() => B.getIndex()[lostKey], "B to list chapter 3");
+  B.request(lostKey);
+  await sleep(200);
+  assert.ok(!adB.store.has(lostKey), "its text is nowhere");
+  const again = { ...e2, translated: "Chapter three, fetched again", savedAt: 4000, pageTitle: "Ch 3" };
+  adA.store.set(lostKey, again);
+  await A.onLocalSave(lostKey, again);
+  await waitFor(async () => adB.store.has(lostKey), "B to pull chapter 3 at once", 3000);
+
   // The ends introduce themselves, so each side can tell what it is linked to
   assert.deepStrictEqual(B.status().devices.map((d) => [d.role, d.via]), [["extension", "local"]], "the site sees one end: an extension");
   assert.ok(B.status().devices[0].id && B.status().devices[0].id === A.id, "which names itself");

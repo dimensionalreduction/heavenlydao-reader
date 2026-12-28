@@ -153,6 +153,8 @@ function handleMessage(message, sender) {
   if (message.type === "listModels") {
     return listGeminiModels().then((models) => ({ models }));
   }
+  // the popup asks the browser for the site, and may be gone at the answer: what to start then (start-when-allowed.js)
+  if (/^start:/.test(message.type) && ownPage(sender)) return startWhenAllowed.answer(message) || undefined;
   if (message.type === "calibrate:start" && ownPage(sender)) return startCalibrate(Number(message.tabId), message.mode).then(() => ({ ok: true }), (e) => ({ error: e.message }));
   // Calibrate's Save: what the extension itself reads with the rule, before it is kept (p2p-host.js tryRule, in this page)
   if (message.type === "rule:try" && !message.target && sender.tab) return self.__tryRule(message).then((result) => ({ result }), (e) => ({ error: e.message }));
@@ -193,6 +195,9 @@ const startCalibrate = (tabId, mode) => browser.storage.local.set({ calibrateTab
 const startDetect = (tabId, o) => browser.tabs.executeScript(tabId, { code: "window.__P2PREAD_DETECT_LOCAL = " + (o.local ? "true" : "false") + "; window.__P2PREAD_DETECT_BOOK = " + (o.book ? "true" : "false") + "; window.__P2PREAD_DETECT_HAS_LIST = " + (o.hasList ? "true" : "false") + ";" })
   .then(() => browser.tabs.executeScript(tabId, { file: "user-rules.js" }))
   .then(() => browser.tabs.executeScript(tabId, { file: "book-detect.js" }));
+// What was pressed in the popup on a site the browser asks about first: done here at the answer, as the question can close the popup (what the popup does itself
+// goes on in it, or when it is opened again: Firefox opens it only for a click)
+const startWhenAllowed = StartWhenAllowed.create(browser, (m) => (m.type === "calibrate:start" ? startCalibrate(Number(m.tabId), m.mode) : m.type === "tab:reload" ? browser.tabs.reload(Number(m.tabId)) : startDetect(Number(m.tabId), m)));
 // (as soon as the page can be read, not when the last of its pictures and ads is there: chrome/background.js says why)
 browser.tabs.onUpdated.addListener((tabId, info) => {
   if (!info.status && !info.url && !info.title) return;
