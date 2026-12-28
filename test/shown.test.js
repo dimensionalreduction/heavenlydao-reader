@@ -159,6 +159,77 @@ const at = (state) => state.tabs.get([...state.tabs.keys()][0]);
   state.idle();
   assert.strictEqual(state.registered.size, 0, "and taken away with the tab");
 
+  // ---- a box for each picture (each): all of them, or an error that says which did not come ----
+  // (rounds: how many pictures are in their boxes at each look; the boxes that never get one)
+  const boxed = (rounds, never = [], check = 0) => {
+    let n = 0;
+    return load({ answer: (op, want, s) => {
+      if (op === "look") return { url: at(s), ready: "complete", n: 3, key: "k" };
+      if (op === "html") return "<p>" + n + "</p>";
+      if (op !== "scroll") return null;
+      assert.strictEqual(want.each, ".box");
+      const have = rounds[Math.min(n++, rounds.length - 1)];
+      return check && n === check ? { check: true } : { boxes: Array.from({ length: 12 }, (_, i) => (i < have && !never.includes(i + 1) ? pics(i + 1) : "")), end: n >= rounds.length };
+    } });
+  };
+  const eachWant = { images: ".box img", scroll: true, each: ".box" };
+  r = await boxed([3, 7, 7, 12]).shown("https://a.example/read/1", eachWant);
+  assert.deepStrictEqual([r.ok, r.pictures, r.html], [true, Array.from({ length: 12 }, (_, i) => pics(i + 1)), "<p>4</p>"], "all twelve in order; the page's words as they are after the scrolling");
+  r = await boxed([3, 12], [5]).shown("https://a.example/read/1", eachWant);
+  assert.deepStrictEqual([r.ok, r.pictures, /picture 5 of 12 did not come/.test(r.error)], [false, undefined, true], "one that never came: " + r.error);
+  r = await boxed([3, 12], [2, 5]).shown("https://a.example/read/1", eachWant);
+  assert.ok(!r.ok && /pictures 2, 5 of 12 did not come/.test(r.error), r.error);
+  r = await boxed([3, 7, 12], [], 2).shown("https://a.example/read/1", eachWant);
+  assert.ok(!r.ok && /its check/.test(r.error), r.error);
+
+  // ---- an address the site sends on to another of its own: its frames are for that one ----
+  {
+    const to = (s) => at(s).replace("https://old.example", "https://new.example");
+    ({ shown, state } = load({ answer: (op, want, s) => (op === "look" ? { url: to(s), ready: "complete", n: s.registered.size > 1 ? 1 : 0, key: "k" } : op === "scroll" ? { urls: [pics(1)], end: true } : op === "html" ? "<p>there</p>" : null) }));
+    r = await shown("https://old.example/read/1", { images: ".pages img", scroll: true });
+    assert.deepStrictEqual([r.ok, r.url, r.html, r.pictures], [true, "https://new.example/read/1", "<p>there</p>", [pics(1)]]);
+    const did = state.log.filter((l) => l[0] === "frames" || l[0] === "reload" || l[0] === "create").map((l) => l.slice(0, 2).join(" "));
+    assert.deepStrictEqual(did, ["frames https://old.example/*", "create https://old.example/read/1#p2pread-shown", "frames https://new.example/*", "reload"]);
+    await shown("https://old.example/read/2", { images: ".pages img", scroll: true });
+    assert.strictEqual(state.log.filter((l) => l[0] === "frames").length, 2, "known from then on");
+    state.idle();
+    assert.strictEqual(state.registered.size, 0, "both taken away with the tab");
+  }
+
+  // ---- a check the site puts up over a list being paged: the person's, and never the list's end ----
+  // (passes: the look at which it is passed; after: the list goes on by itself, or only when the button is pressed again)
+  const guarded = (passes, after) => {
+    const s = { page: 1, up: false, looks: 0, presses: 0 };
+    return { s, answer: (op, want, st) => {
+      if (op === "look") {
+        if (s.up && ++s.looks >= passes) { s.up = false; if (after === "goes on") s.page = 2; }
+        return { url: at(st), ready: "complete", n: 5, key: "p" + s.page, refused: 0, check: s.up };
+      }
+      if (op === "press") {
+        s.presses++;
+        if (!s.looks) s.up = true; else s.page = 2;
+        return true;
+      }
+      return op === "html" ? "<p>page " + s.page + "</p>" : null;
+    } };
+  };
+  for (const [passes, after, said] of [[30, "goes on", "<p>page 2</p>"], [30, "pressed again", "<p>page 2</p>"], [1e9, "", undefined]]) {
+    const site = guarded(passes, after);
+    ({ shown, state } = load({ answer: site.answer }));
+    await shown("https://a.example/book", { list: ".list", next: ".next" });
+    r = await shown("https://a.example/book", { list: ".list", next: ".next" }, { page: 2 });
+    assert.deepStrictEqual([r.ok, r.html, r.end], [!!said, said, undefined], after + ": " + JSON.stringify(r));
+    assert.strictEqual(state.log.filter((l) => l[0] === "front").length, 1, "the tab comes to the front for the person, once");
+    if (!said) assert.ok(/check was not passed/.test(r.error), r.error);
+  }
+  // (put up as the page opens, and passed, with nothing after it: an error, not an empty list)
+  {
+    let looks = 0;
+    ({ shown } = load({ answer: (op, want, s) => (op === "look" ? { url: at(s), ready: "complete", n: 0, key: "0", check: ++looks < 30 } : "<p></p>") }));
+    r = await shown("https://a.example/book", { list: ".list", next: ".next" });
+    assert.ok(!r.ok && /after the site's check/.test(r.error), JSON.stringify(r));
+  }
+
   // ---- a reader turned page by page: its key pressed until the chapter ends ----
   const reader = (pages, urlOf, ahead) => {
     let n = 1;

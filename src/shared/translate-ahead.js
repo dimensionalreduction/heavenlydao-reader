@@ -95,7 +95,10 @@ var TranslateAhead = (function () {
       files.push("comic-page.js");
     }
     if (files.length) await deps.files(tabId, files);
-    await ext.tabs.sendMessage(tabId, { type: only ? "comic:ahead" : "comic:continue", count: COUNT, where: s.where || "", images: s.images || "" }).catch(() => {});
+    // (a site whose rule reads its chapters as a tab shows them: the pages ahead are read so too, comic-page.js pageAt)
+    const rule = typeof RawSources !== "undefined" ? RawSources.ruleFor(s.at) : null;
+    const shown = rule && rule.shown && rule.shown.images ? rule.shown : undefined;
+    await ext.tabs.sendMessage(tabId, { type: only ? "comic:ahead" : "comic:continue", count: COUNT, where: s.where || "", images: s.images || "", shown }).catch(() => {});
   }
 
   // A tab with Translate ahead on went to another address (or finished loading one): another site ends it; a page of the same site is gone on to once it is there
@@ -154,7 +157,7 @@ var TranslateAhead = (function () {
         return message.wait ? p : { ok: true };
       }
       if (message.type === "ahead:show" && s.kind === "pictures" && Array.isArray(message.urls)) {
-        return deps.comic("translate", Object.assign({ tabId, urls: message.urls.slice(0, 400), referer: String(message.referer || sender.tab.url || "") }, await payment(s)));
+        return deps.comic("translate", Object.assign({ tabId, urls: message.urls.slice(0, 400), of: Number(message.of) || 0, referer: String(message.referer || sender.tab.url || "") }, await payment(s)));
       }
       if (message.type === "ahead:pictures" && s.kind === "pictures" && Array.isArray(message.pages)) {
         if (message.where && typeof message.where === "string" && message.where.length < 300) { s.where = message.where; saveSessions(); }

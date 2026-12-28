@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "heavenlydao.com Reader",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "browser_specific_settings": {
     "gecko": {
       "id": "reader@heavenlydao.com",
@@ -71,6 +71,7 @@
       "wtr-terms.js",
       "raw-sources.js",
       "user-rules.js",
+      "picture-words.js",
       "base-glossary.js",
       "term-pool.js",
       "pool-hints.js",

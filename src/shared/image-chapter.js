@@ -385,7 +385,7 @@
     return out;
   }
 
-  // manifest: { key, title }; pages: [{ bytes, type, w?, h? }]
+  // manifest: { key, title }; pages: [{ bytes, type, w?, h?, words? }] (words: the texts its site lays over the picture, picture-words.js)
   function packBundle(manifest, pages) {
     if (!pages.length || pages.length > MAX_PAGES) throw new Error("a chapter has 1 to " + MAX_PAGES + " pictures");
     const files = pages.map((p, i) => ({ name: "p" + String(i + 1).padStart(3, "0") + "." + (EXT[p.type] || "bin"), data: p.bytes }));
@@ -393,7 +393,7 @@
       v: VERSION,
       key: String(manifest.key || ""),
       title: String(manifest.title || ""),
-      pages: pages.map((p, i) => ({ file: files[i].name, type: p.type, bytes: p.bytes.length, ...(p.w ? { w: p.w, h: p.h } : {}) }))
+      pages: pages.map((p, i) => ({ file: files[i].name, type: p.type, bytes: p.bytes.length, ...(p.w ? { w: p.w, h: p.h } : {}), ...(p.words && p.words.length ? { words: p.words } : {}) }))
     };
     const out = zip([{ name: "manifest.json", data: new TextEncoder().encode(JSON.stringify(info)) }, ...files]);
     if (out.length > MAX_BUNDLE_BYTES) throw new Error("this chapter's pictures are over " + Math.round(MAX_BUNDLE_BYTES / 1048576) + " MB");
@@ -565,17 +565,19 @@
       async touch(key) {
         await modify(key, (r) => ({ ...r, readAt: Date.now() }));
       },
-      // what is kept of a chapter, without its pictures: { pages, size, savedAt, title } or null
+      // what is kept of a chapter, without its pictures: { pages, size, savedAt, title, words? } or null (words: the start of what its site lays over them, when it does)
       async info(key) {
         const r = await read(key);
-        return r ? { pages: r.pages.length, size: r.size, savedAt: r.savedAt, title: r.manifest.title || "", pinned: !!r.pinned } : null;
+        const words = r ? r.manifest.pages.flatMap((p) => (p.words || []).map((t) => t.text)).join("\n").slice(0, 1500) : "";
+        return r ? { pages: r.pages.length, size: r.size, savedAt: r.savedAt, title: r.manifest.title || "", pinned: !!r.pinned, ...(words ? { words } : {}) } : null;
       },
-      // one picture: { bytes, type } or null
+      // one picture: { bytes, type, w?, h?, words? } or null
       async page(key, i) {
         const r = await read(key);
         const e = r && r.pages[i];
         if (!e) return null;
-        return { bytes: new Uint8Array(await r.blob.slice(e.start, e.start + e.length).arrayBuffer()), type: e.type, ...(e.w ? { w: e.w, h: e.h } : {}) };
+        const { words } = r.manifest.pages[i] || {};
+        return { bytes: new Uint8Array(await r.blob.slice(e.start, e.start + e.length).arrayBuffer()), type: e.type, ...(e.w ? { w: e.w, h: e.h } : {}), ...(words && words.length ? { words } : {}) };
       },
       // the whole bundle as bytes, or null
       async bundle(key) {

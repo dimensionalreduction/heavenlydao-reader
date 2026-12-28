@@ -406,6 +406,9 @@ var BookVisit = (function () {
   // One tab for a site, one page at a time in it; the next page is opened in the same tab, and it is closed when nothing has used it for a while.
   // want.scroll: the chapter's pictures come as the page is scrolled: it is scrolled through, and every picture it showed on the way is in `pictures`. A tab in the
   // background draws no frames and is not told what is in view, so nothing comes there by itself: `frames` (shown-frames.js) does both for the page.
+  // want.each: a box for each picture, there before the picture is: one that stayed empty as the page went by is gone back to, and a chapter with one still empty is an error
+  // (which of them did not come), never a chapter with a hole in it. Many steps are made in one call: a background tab's timers go once a second after ten seconds, and each
+  // call waits for one (comix.li's 109 pictures: two minutes a step at a time).
   // want: { list, text, images } the selectors of what is looked for: the page is there when they find something and it no longer changes (none given: the page's words);
   //       open: [{ selector, says }]: pressed first, one after the other: the tab of the page its list is under; with `each`, every one of them that has none of the
   //       list under it: the volumes a list is folded in;
@@ -424,6 +427,7 @@ var BookVisit = (function () {
   const FRAMES_AFTER_MS = 8 * 1000; // nothing there after this: the page may be waiting for its frames
   const SCROLL_STEPS = 600; // of nine tenths of the window each
   const SCROLL_GAP_MS = 60;
+  const BOXES_MS = 10 * 1000; // no picture more in this long (want.each): the rest will not come
   const MAX_TURNS = 400; // pages of a reader turned one by one
   const TURN_LOOK_MS = 120;
   const [NEXT_WORDS, PREV_WORDS] = typeof UserRules !== "undefined" && UserRules.NEXT_PAGE ? [UserRules.NEXT_PAGE.source, UserRules.PREV_PAGE.source] : ["\\bnext\\b|›|»|→", "\\bprev|\\bback\\b|‹|«|←"];
@@ -446,7 +450,9 @@ var BookVisit = (function () {
     const checkUp = () => {
       const asks = (t) => /(?:verify|confirm|prove)\s+(?:that\s+)?you(?:['’]?re|\s+are)\s+(?:a\s+)?(?:human|not\s+a\s+(?:ro)?bot)|are\s+you\s+(?:a\s+)?(?:human|robot)\b|i['’]?m\s+not\s+a\s+robot|complete\s+the\s+(?:security\s+)?(?:check|captcha|challenge)|если вы человек|вы не робот|я не робот|人机验证|人機驗證|安全验证|ロボットではありません|로봇이 아닙니다|no soy un robot|não sou um robô|ich bin kein roboter/i.test(String(t || "").slice(0, 3000));
       const up = (e) => e.getClientRects().length > 0 && e.getBoundingClientRect().height > 60;
-      return [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog[open], [class*="modal" i], [class*="captcha" i], [class*="challenge" i]')].some((e) => asks(e.textContent) && up(e))
+      // (its words may be in a frame, which this page's text does not have: comix.li's <iframe src="/@waf/challenge" title="Security check"> in a dialog)
+      const framed = (e) => [...e.querySelectorAll("iframe")].some((f) => /captcha|challenge|security.?check|verif(?:y|ication)/i.test((f.getAttribute("src") || "") + " " + f.title) && up(f));
+      return [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog[open], [class*="modal" i], [class*="captcha" i], [class*="challenge" i]')].some((e) => (asks(e.textContent) || framed(e)) && up(e))
         || (!!document.body && document.body.innerText.length < 1500 && asks(document.body.innerText));
     };
     if (op === "scroll") {
@@ -459,12 +465,50 @@ var BookVisit = (function () {
       const el = page ? document.scrollingElement || document.documentElement : box;
       const seen = window.__p2preadScroll || (window.__p2preadScroll = { el, at: 0 });
       const on = seen.el && seen.el.isConnected ? seen.el : el; // (the same one all the way, when its pictures come and go)
-      on.scrollTop = seen.at;
       const paged = on === document.scrollingElement || on === document.documentElement;
-      (paged ? document : on).dispatchEvent(new Event("scroll", { bubbles: paged }));
-      document.dispatchEvent(new Event("p2pread:frame"));
-      seen.at = on.scrollTop + Math.max(200, (paged ? innerHeight : on.clientHeight) * 0.9);
-      return { urls: shownPictures().map((u) => new URL(u, location.href).href).filter((u) => /^https:/.test(u)), end: on.scrollTop + (paged ? innerHeight : on.clientHeight) >= on.scrollHeight - 4 };
+      const ended = () => on.scrollTop + (paged ? innerHeight : on.clientHeight) >= on.scrollHeight - 4;
+      const step = (to) => { // (to: a box gone back to)
+        on.scrollTop = to ? on.scrollTop + to.getBoundingClientRect().top - (paged ? 0 : on.getBoundingClientRect().top) : seen.at;
+        (paged ? document : on).dispatchEvent(new Event("scroll", { bubbles: paged }));
+        document.dispatchEvent(new Event("p2pread:frame"));
+        if (!to) seen.at = on.scrollTop + Math.max(200, (paged ? innerHeight : on.clientHeight) * 0.9);
+      };
+      const inBox = (b) => {
+        const u = (b.tagName === "IMG" ? [b] : [...b.querySelectorAll("img")]).filter((i) => !small(i)).map(addressOf).find(Boolean);
+        return u && /^https:/.test(new URL(u, location.href).href) ? new URL(u, location.href).href : "";
+      };
+      if (!all(want.each).length) {
+        step();
+        return { urls: shownPictures().map((u) => new URL(u, location.href).href).filter((u) => /^https:/.test(u)), end: ended() };
+      }
+      // a turn of the page's own work, which a background tab does not slow down as it does its timers
+      const tick = () => new Promise((ok) => { const c = new MessageChannel(); c.port1.onmessage = () => { c.port1.close(); ok(); }; c.port2.postMessage(0); });
+      const got = seen.got || (seen.got = []); // (kept: a reader may take out what is far from view)
+      const take = () => all(want.each).forEach((b, i) => { got[i] = inBox(b) || got[i] || ""; });
+      const wait = async (b, ms) => {
+        const till = performance.now() + ms;
+        do await tick(); while (b && !inBox(b) && performance.now() < till);
+        take();
+      };
+      return (async () => {
+        const till = performance.now() + 700;
+        take();
+        while (!seen.end && performance.now() < till) {
+          step();
+          seen.end = ended();
+          const top = paged ? 0 : on.getBoundingClientRect().top;
+          await wait(all(want.each).find((b) => b.getBoundingClientRect().bottom > top + 1), 60);
+        }
+        while (seen.end && got.includes("") && performance.now() < till) {
+          const left = got.flatMap((u, i) => (u ? [] : [i]));
+          const at = left.find((i) => i > (seen.back === undefined ? -1 : seen.back));
+          seen.back = at === undefined ? left[0] : at; // (one after the other, and round again)
+          const b = all(want.each)[seen.back];
+          step(b);
+          await wait(b, 250);
+        }
+        return checkUp() ? { check: true } : { boxes: got.slice(), end: !!seen.end };
+      })();
     }
     if (op === "turn") {
       // the key that turns the page, for whatever listens for it; go: false, only what is there now
@@ -787,11 +831,30 @@ var BookVisit = (function () {
       const r = await askShown(tabId, "scroll", want).catch(() => null);
       if (!r) break;
       if (r.check) return null;
+      if (r.boxes) return boxed(tabId, want, r);
       const more = take(r);
       quiet = r.end && !more ? quiet + 1 : 0; // (at the end: until no more come)
       await sleep(r.end ? 300 : SCROLL_GAP_MS);
     }
     return urls;
+  }
+  // The same where each picture has a box (want.each): all of them, or an error that says which did not come
+  async function boxed(tabId, want, r) {
+    const left = (x) => x.boxes.flatMap((u, i) => (u ? [] : [i + 1]));
+    for (let n = -1, at = Date.now(); !r.end || left(r).length; ) {
+      const now = r.boxes.length - left(r).length;
+      if (now > n) at = Date.now();
+      else if (Date.now() - at > BOXES_MS) break;
+      n = now;
+      await sleep(SCROLL_GAP_MS);
+      const next = await askShown(tabId, "scroll", want).catch(() => null);
+      if (!next) break;
+      if (next.check) return null;
+      r = next;
+    }
+    const no = left(r);
+    if (no.length) throw new Error((no.length === 1 ? "picture " : "pictures ") + no.slice(0, 10).join(", ") + (no.length > 10 ? " ..." : "") + " of " + r.boxes.length + " did not come on the chapter's page: try again");
+    return r.boxes;
   }
   // How a reader's address says its page, turned from `from` to `to` in one chapter: "after" (put after the first's), "in" (the last number of it), or "" when `to`
   // is another chapter's.
@@ -853,11 +916,12 @@ var BookVisit = (function () {
   }
   // Waits until what is looked for is in the tab and stays as it is (was: what was there before a button was pressed: until it is something else).
   // -> { seen } (empty: nothing came of it) or { error }
-  async function settled(tabId, want, was, soon) {
+  // from: the origin asked for, when it matters that the site sent the tab on to another -> { moved: where it is now }
+  async function settled(tabId, want, was, soon, from) {
     const started = Date.now();
     let there = 0, asked = false, last = "", same = 0, seen = null;
     const opens = was === undefined && want.open ? want.open : [];
-    let opened = 0, openedAt = 0, twice = false, again = false, more = 0, stuck = 0;
+    let opened = 0, openedAt = 0, twice = false, again = false, more = 0, stuck = 0, met = false;
     while (there ? Date.now() - there < (want.within || SHOWN_WAIT_MS) + more : Date.now() - started < CHECK_WAIT_MS) {
       await sleep(500);
       let t = null;
@@ -873,9 +937,14 @@ var BookVisit = (function () {
           asked = true;
           await ext.tabs.update(tabId, { active: true }); // it needs the person: the tab comes to the front
         }
+        if (now && !now.old && now.check) { // (put up over a page that is there: from here it is the person's time, not the page's)
+          met = true;
+          there = 0;
+        }
         continue;
       }
       if (!now || now.old || !/^https:/.test(now.url || "")) continue; // (still on its way, or the page before)
+      if (from && new URL(now.url).origin !== from) return { moved: new URL(now.url).origin };
       seen = now;
       if (!there && (t.status === "complete" || now.ready !== "loading")) there = Date.now();
       if (!now.n && t.status === "complete" && REFUSED_TITLE.test(t.title || "")) return { error: "the site refuses the browser too (" + String(t.title).slice(0, 40) + ")" };
@@ -918,7 +987,10 @@ var BookVisit = (function () {
       }
     }
     if (!there) return { error: "the site's check was not passed within " + CHECK_WAIT_MS / 1000 + " seconds" };
-    return { seen, empty: !seen || !seen.n || seen.key === was };
+    const empty = !seen || !seen.n || seen.key === was;
+    // (nothing new after a check that was put up: it is not the list's end. Pressed again, or said)
+    if (met && empty && was === undefined) return { error: "nothing came after the site's check: try again" };
+    return { seen, empty, ...(met && empty ? { refused: true } : {}) };
   }
   // Where a row that is no link leads: pressed in the list's tab, the address the tab has then. -> { ok, went } (went "": the tab stayed where it was)
   async function went(c, want, empty) {
@@ -996,7 +1068,15 @@ var BookVisit = (function () {
       c.seen.add(was);
       if (!(await askShown(c.tabId, "press", { ...want, page: press.page }))) return { ok: true, url: address, html: "", end: true };
     } else await open(acts);
-    let s = await settled(c.tabId, want, was, canFrames && !press && !acts);
+    let s = await settled(c.tabId, want, was, canFrames && !press && !acts, canFrames && !press && acts && !c.moved ? origin : "");
+    if (s.moved) {
+      // (an old address of the site, which sends its visitors on to the new one: the frames are for that one, and the page is loaded again with them. comix.to)
+      c.moved = s.moved;
+      await framesOn(c.moved);
+      await askShown(c.tabId, "mark", want).catch(() => null);
+      await ext.tabs.reload(c.tabId);
+      s = await settled(c.tabId, want, was);
+    }
     if (s.nothing) {
       // (a page that draws itself in frames, and got none in the background)
       await open(true);
@@ -1007,9 +1087,10 @@ var BookVisit = (function () {
     if (press && s.empty) return { ok: true, url: address, html: "", end: true }; // (pressed, and the list stayed as it was)
     if (want.goes) return went(c, want, s.empty);
     if (want.rows && want.rows.to && !s.empty) await rowsIn(c.tabId, want.list, want.rows).catch(() => {});
-    const html = await askShown(c.tabId, "html", { max: MAX_BODY, text: want.text || "" });
+    let html = await askShown(c.tabId, "html", { max: MAX_BODY, text: want.text || "" });
     const pictures = want.images && !s.empty ? (want.turn ? await turned(c.tabId, want) : want.scroll ? await scrolled(c.tabId, want) : undefined) : undefined;
     if (pictures === null) return { ok: false, error: "the site put up its check while the chapter was being read" };
+    if (pictures && want.each) html = (await askShown(c.tabId, "html", { max: MAX_BODY, text: "" }).catch(() => "")) || html; // (what its script put on the page meanwhile: which chapter is next)
     return { ok: true, url: ((s.seen && s.seen.url) || address).replace(FRAMES, ""), html: html || "", ...(pictures ? { pictures } : {}), ...(s.empty ? { empty: true } : {}) };
   }
   function shown(url, want, press) {
@@ -1054,6 +1135,7 @@ var BookVisit = (function () {
         if (c.waiting) return;
         shownTabs.delete(origin);
         framesOff(origin);
+        if (c.moved && !shownTabs.has(c.moved)) framesOff(c.moved);
         if (c.tabId !== null) Promise.resolve(ext.tabs.remove(c.tabId)).catch(() => {});
       }, SHOWN_IDLE_MS);
     });

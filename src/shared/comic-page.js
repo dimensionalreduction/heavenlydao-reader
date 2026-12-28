@@ -238,6 +238,9 @@
       state.status = (m.unread ? "Partly translated: picture" + (/[,–]/.test(m.unread) ? "s " : " ") + m.unread + " not read" : m.note ? "Translated, not drawn: " + m.note.replace(/^Drawing was not paid for: /, "") : "Translated") + (m.tickets ? " · " + m.tickets + " tickets" : m.usd ? " · $" + m.usd.toFixed(3) : "");
       show("made");
       return;
+    } else if (m.type === "comic:urls") { // (all the chapter's pictures, of which this page had a few so far: comic-host.js wholeOf)
+      if (m.at === here() && Array.isArray(m.urls)) api.reset(m.urls);
+      return;
     } else if (m.type === "comic:toggle") return textMode ? textMode.toggle() : show(state.showing === "made" ? "original" : "made");
     // (the popup: stop: true while it shows Stop; else Listen, which a Listen already going does not start again)
     else if (m.type === "page:listen") { if (state.imgs.length) return; if (m.stop) return stopSpeaking(); state.voice = m.voice === "ai" ? "ai" : "browser"; return speaking ? (m.start ? undefined : stopSpeaking()) : speak(); }
@@ -268,31 +271,45 @@
     return urls;
   }
   const fetched = new Map(); // a page ahead's address -> { pictures, next } (fetched once in this page)
+  // One of them: fetched as the tab would; or, where the site's rule says its chapters are read as a tab shows them (o.shown: what it sends has neither the pictures nor the next
+  // chapter, comix.li), opened by the extension in a background tab. null when it did not come
+  async function pageAt(url, o) {
+    if (!o.shown) {
+      const doc = await NextPage.fetchDoc(url);
+      return doc && { pictures: picturesIn(doc, url, o), next: NextPage.find(doc, url) };
+    }
+    const r = await ext.runtime.sendMessage({ type: "site:shown", url, want: o.shown }).catch(() => null);
+    if (!r || !r.ok) return null;
+    const doc = new DOMParser().parseFromString(r.html || "", "text/html");
+    return { pictures: r.pictures && r.pictures.length ? r.pictures : picturesIn(doc, url, o), next: NextPage.find(doc, url) };
+  }
   // The next pages after this one, as many as asked (their Next links, each page fetched as the tab would), sent to be made; a page with no pictures ends it
   async function lookAhead(o, mine) {
     const n = Math.max(0, Math.min(5, Number(o.count) || 0));
     if (!n || typeof NextPage === "undefined") return;
     if (!state.where && state.imgs.some(Boolean)) state.where = ImageChapter.whereOf(state.imgs, document);
     const pages = [];
+    const tell = () => {
+      aheadNow.of = pages.length;
+      aheadNow.ready = 0;
+      if (pages.length || state.status) paint();
+      ext.runtime.sendMessage({ type: "ahead:pictures", pages, where: state.where }).catch(() => {});
+    };
     let next = NextPage.find(document, location.href);
     for (let i = 0; i < n && next && mine === aheadRun; i++) {
       let page = fetched.get(next);
       if (!page) {
-        const doc = await NextPage.fetchDoc(next);
-        if (!doc) break;
-        page = { pictures: picturesIn(doc, next, o), next: NextPage.find(doc, next) };
+        page = await pageAt(next, o);
+        if (!page) break;
         fetched.set(next, page);
         if (fetched.size > 30) fetched.delete(fetched.keys().next().value);
       }
       if (!page.pictures.length || same(page.pictures, state.urls)) break;
       pages.push({ url: next, pictures: page.pictures });
       next = page.next;
+      if (o.shown && mine === aheadRun && i < n - 1 && next) tell(); // (each takes a while to read: the first is made meanwhile)
     }
-    if (mine !== aheadRun) return;
-    aheadNow.of = pages.length;
-    aheadNow.ready = 0;
-    if (pages.length || state.status) paint();
-    ext.runtime.sendMessage({ type: "ahead:pictures", pages, where: state.where }).catch(() => {});
+    if (mine === aheadRun) tell();
   }
   // The tab is on another page of the site (loaded, or shown in place by the site's script): its pictures, once there, are shown as made (or being made), then the ones ahead
   async function goOn(o) {
@@ -308,7 +325,8 @@
     }
     if (!urls.length || mine !== aheadRun) return;
     api.reset(urls);
-    ext.runtime.sendMessage({ type: "ahead:show", urls, referer: location.href }).catch(() => {});
+    const of = o.shown && o.shown.each ? document.querySelectorAll(o.shown.each).length : 0; // (how many there will be, where they come as the page is scrolled)
+    ext.runtime.sendMessage({ type: "ahead:show", urls, referer: location.href, of }).catch(() => {});
     return lookAhead(o, mine);
   }
 

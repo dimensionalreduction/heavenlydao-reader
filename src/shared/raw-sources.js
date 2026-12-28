@@ -21,6 +21,10 @@
 //                        attribute holds each page's address, a page selector) or { links: "<selector>" } (the links to them), or pages(doc, base) -> [url]
 //               boxes    instead of list: a CSS selector for the elements that hold the links; `pick` says which one ("first", "last" or an
 //                        index) and the links are the ones under it (a page with several lists, or a list inside the content box)
+//                        or { button: "<selector>" } with `shown`: the buttons of a bar with no addresses, the next one pressed in the list's tab
+//               shown    true: the list is read from its page as a tab of the site shows it (BookVisit.shown), for a list the page's script gets in a way only the page can
+//               once     true: a chapter is in the list once for each group that uploads it: one of each is kept (oneOfEach), of the group with the most chapters when
+//                        `by` says whose each is: a CSS selector for the group's name in the chapter's row
 //               reverse  the list is newest first (true), so it is turned round
 //               url      url(address) -> the list page, from any address of the novel (a chapter's, or its book page). Without it the
 //                        page is found from a chapter's own link to it ("目录", "Table of Contents"...), see tocLinkOf
@@ -36,6 +40,11 @@
 //   toc.gap   milliseconds between requests for the list pages (default 1000); a site that answers 429 gets longer, and is waited for
 //   toc.list, toc.pages as functions also get the page's raw text as a last argument: list(doc, base, html), pages(doc, base, html). The page's
 //             scripts are removed before it is parsed, so a list that a script holds as data (ranobes.top's window.__DATA__) is read from `html`.
+//   shown     the chapters are read from their pages as a tab of the site shows them (BookVisit.shown), what is looked for on them: { images, scroll: true, each }. scroll: the
+//             pictures come on the page as it is scrolled. each: a CSS selector for the boxes that are there from the start, one for each picture: a chapter is read whole, or
+//             not at all, and one opened in the person's own tab is known to have more pictures than it shows yet (comic-host.js)
+//   openPictures  true: the pictures' servers let anyone read them and refuse a request that says it comes from the site: they are asked for without a Referer, without
+//             cookies, and without the browser being asked to allow each server (comix.li: over 50 for one chapter)
 //   nav       { next, prev }: CSS selectors of the links to the next and the previous chapter on a chapter's page (rules the person added; the usual places are
 //             tried when it finds nothing, or when a site has no nav)
 //   user      (set by user-rules.js) the rule was added by the person, not built in
@@ -148,7 +157,17 @@
     return at(el, "aria-label") || at(el, "title") || at(img, "alt") || at(img, "title");
   }
 
-  function linksUnder(doc, selector, base, keep) {
+  // Whose a chapter of the list is (toc.by): the group's name in the chapter's own row, the nearest box around its link that has one and no other chapter
+  function groupOf(a, by, selector) {
+    for (let row = a.parentElement; row; row = row.parentElement) {
+      if (row.querySelectorAll(selector).length > 1) return "";
+      const g = row.querySelector(by);
+      if (g) return String(g.textContent || "").replace(/\s+/g, " ").trim();
+    }
+    return "";
+  }
+
+  function linksUnder(doc, selector, base, keep, by) {
     const out = [];
     const seen = new Set();
     const wordless = new Map();
@@ -160,6 +179,8 @@
       if (seen.has(url)) { if (words && wordless.has(url)) { wordless.get(url).title = linkText(a); wordless.delete(url); } continue; }
       seen.add(url);
       const c = { title: linkText(a), url };
+      const group = by ? groupOf(a, by, selector) : "";
+      if (group) c.by = group;
       if (!words) wordless.set(url, c);
       out.push(c);
     }
@@ -184,7 +205,7 @@
     if (r.toc) {
       const t = { ...r.toc };
       const selector = t.list; // (kept before t.list is replaced below)
-      let read = typeof selector === "string" ? (doc, base) => linksUnder(doc, selector, base) : selector;
+      let read = typeof selector === "string" ? (doc, base) => linksUnder(doc, selector, base, null, t.by) : selector;
       if (typeof t.boxes === "string") {
         const { boxes, pick } = t;
         read = (doc, base) => {
@@ -202,7 +223,18 @@
         t.read = read; // one page's links as the page has them (several pages are joined first and reversed once)
         t.list = t.reverse ? (doc, base, html) => read(doc, base, html).reverse() : read;
       }
-      if (t.pages && typeof t.pages === "object") {
+      if (t.listUrl && !t.url) { // where the list page is, said as data, as a rule a person adds says it: { match, to }
+        const { match, to } = t.listUrl;
+        const at = new RegExp(match);
+        t.url = (url) => { const m = at.exec(url); return m ? to.replace(/\$(\d)/g, (_, i) => m[i] || "") : null; };
+      }
+      const button = t.pages && typeof t.pages === "object" ? t.pages.button : "";
+      if (t.shown === true) t.look = t.shown = { list: typeof selector === "string" ? selector : "", ...(button ? { next: button } : {}) }; // (what is looked for on the page in its tab)
+      if (button) {
+        // (the next page has no address: named by its number, and the button pressed in the list's tab, until there is none or nothing new comes: p2p-host.js shownPage)
+        t.windowed = t.chain = t.counted = true;
+        t.pages = (doc, base) => [String(base).split("#")[0] + "#p2pread-next=" + ((Number((/#p2pread-next=(\d+)$/.exec(base) || [])[1]) || 1) + 1)];
+      } else if (t.pages && typeof t.pages === "object") {
         const { options, links, attr } = t.pages;
         const sel = options || links;
         t.pages = (doc, base) => {
@@ -707,6 +739,17 @@
   const PREV_SELECTORS = ['link[rel="prev"]', 'a[rel="prev"]', "a.prev-chapter", "a.prev_chapter", "a.prevchap", "#prev_chapter a", ".prev-chap a", ".nav-previous a", "a#prev", "a#prev_url", "a.prev"];
   const PREV_TEXT = /上一[章节節回]|prev(?:ious)? chapter|^prev(?:ious)?\s*[‹«←<]*$|^[‹«←<]+\s*prev(?:ious)?$/i;
 
+  // The next chapter a page names for MAL-Sync (a reading tracker: <script id="syncData" type="application/json">{ "page": "chapter", "next_chapter_url": ... }), for a site whose
+  // Next is a button with no address (comix.li). Its script puts it on the page: it is there in a tab, and in a page read as its tab shows it, not in what the site sends
+  function syncedNext(doc) {
+    try {
+      const d = JSON.parse(doc.querySelector("script#syncData").textContent);
+      return d.page === "chapter" && typeof d.next_chapter_url === "string" ? d.next_chapter_url : "";
+    } catch (e) {
+      return "";
+    }
+  }
+
   // The link to the next or the previous chapter, the way a reader follows it. A rule that says where its pages keep them (nav: { next, prev }, CSS selectors:
   // set by the person, or found with the AI button) is believed first; then the usual places and wordings. It never returns another site, the page itself, or
   // a further part of the same chapter. (Call it on the last part of a chapter.)
@@ -750,6 +793,8 @@
       const found = el && usable(el.getAttribute("href"));
       if (found) return found;
     }
+    const synced = which === "next" ? usable(syncedNext(doc)) : null;
+    if (synced) return synced;
     for (const a of doc.querySelectorAll("a")) {
       const text = String(a.textContent || "").trim();
       const found = text && text.length <= 20 && wording.test(text) ? usable(a.getAttribute("href")) : null;
@@ -772,8 +817,9 @@
     return told.length < 1500 && /captcha|challenge|_cf_chl|turnstile|ddos-guard/i.test(s.replace(/\/cdn-cgi\/challenge-platform\/[^"'\s<]*/g, "")); // (Cloudflare puts that script on any page)
   }
 
-  // The page's own scripts and inline handlers are not wanted (and would only be logged as CSP violations); the text needs neither.
-  const stripScripts = (html) => html.replace(/<script[\s\S]*?<\/script>/gi, "").replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*')/gi, "");
+  // The page's own scripts and inline handlers are not wanted (and would only be logged as CSP violations); the text needs neither. (Kept: the data that names the next
+  // chapter, syncedNext.)
+  const stripScripts = (html) => html.replace(/<script(?![^>]*\sid\s*=\s*["']?syncData["'\s>])[\s\S]*?<\/script>/gi, "").replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*')/gi, "");
 
   const api = {
     canonicalUrl: (url) => canon(ruleFor(url), url), isCheckPage, tocMorePages, booksLinked, selectAll, linkText, readText, lineTest, dropLines, hiddenIn, SOURCES, MIRRORS, register, registerAll, extend, hostsOf, waitFor, setUserRules, userHosts: () => Object.keys(USER), rawRule: (host) => RAW[String(host).replace(/^www\./, "").toLowerCase()] || null, registerMirror, mirrorUrl, ruleFor, hostOf, hostForSlug, decode, charsetOf, textOf, nextPart, partOf, numberOf, numberForm, headingNumber, chapterSaid, oneOfEach, repeated, inOrder, nextChapter, prevChapter, tocFor, tocLinkOf, tocChapters, tocPageUrls, tocJoin, tocChaptersFromText, stripScripts,

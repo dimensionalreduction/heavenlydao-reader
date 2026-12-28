@@ -3,8 +3,9 @@
 // page, Firefox's background page; with ComicTranslate (comic-translate.js), onnxruntime-web (ort/) and PaddleOCR's detector (models/, Apache-2.0).
 // Paid as the popup says, "key" or "tickets" (the playground's /api/comic, with the sign-in the library's page handed over for this extension), and by the models the person's rules
 // give (Settings › Model rules, handed over by the library's page: pay.js): the top row of each step that can be paid for, the next when it fails. With no rules, the defaults.
-//   { target: "comic", op: "translate", tabId, urls, referer, pay, keys, token, rules, prompts, into, fresh }   -> { ok } when it has started; progress and pictures go to the tab
-//        (the same pictures made already, or being made ahead, are shown as they are, unless fresh: Translate again)
+//   { target: "comic", op: "translate", tabId, urls, referer, of, pay, keys, token, rules, prompts, into, fresh }   -> { ok } when it has started; progress and pictures go to the tab
+//        (the same pictures made already, or being made ahead, are shown as they are, unless fresh: Translate again. A site that puts its pictures on the page as it is scrolled:
+//        `urls` are the ones there so far, `of` how many there will be; the rest are found first, wholeOf)
 //   { target: "comic", op: "ahead", tabId, pages: [{ url, pictures }], pay, keys, token, rules, prompts, into }   the next pages, made one after another while the tab is on this one
 //        (Translate ahead, translate-ahead.js); what is no longer ahead stops
 //   { target: "comic", op: "drop", tabId }   Translate ahead ended for the tab: what was made ahead of it is let go
@@ -246,13 +247,13 @@
 
   // One of the page's pictures, as fetchPages asks for it: its bytes, or an error that says which picture (fatal, not asked again: a 404 or 410, or the work stopped)
   const PICTURE_MS = 45 * 1000;
-  async function pictureOf(url, i, n, signal) {
+  async function pictureOf(url, i, n, signal, open) {
     const stopped = () => Object.assign(new Error("Stopped"), { stopped: true, fatal: true });
     if (signal.aborted) throw stopped();
     const timeout = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(PICTURE_MS) : null;
     const either = timeout && typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : signal;
     try {
-      const res = await fetch(url, { credentials: "include", signal: either });
+      const res = await fetch(url, { credentials: open ? "omit" : "include", signal: either });
       if (!res.ok) throw Object.assign(new Error("HTTP " + res.status + " for picture " + (i + 1) + " of " + n), { fatal: res.status === 404 || res.status === 410, said: true });
       return await res.blob(); // (the body too, under the same time)
     } catch (e) {
@@ -276,7 +277,8 @@
     // (none once the work has failed or been stopped: its failure is the last thing the page and the popup are told)
     const tell = (msg) => { if (w.over || signal.aborted) return; w.last = msg; if (isShown(w)) { toTab(tabId, Object.assign({ type: "comic:progress" }, msg)); status(tabId, msg); } };
     tell({ step: "loading", done: 0, of: m.urls.length });
-    const release = typeof Referer !== "undefined" ? await Referer.use(m.urls, m.referer || "").catch(() => () => {}) : () => {};
+    const open = !!(siteRule(m.referer) || {}).openPictures; // (anyone may read them, and they are refused with the site's page as Referer)
+    const release = typeof Referer !== "undefined" && !open ? await Referer.use(m.urls, m.referer || "").catch(() => () => {}) : () => {};
     const sources = [];
     const originals = []; // (the site's pictures as they came, for Save to library)
     // (the pictures decoded take far more memory than their files, a webtoon's 35 some 300 MB: let go of as soon as the translation is done, or failed)
@@ -284,7 +286,7 @@
     try {
       // two at a time, gently, each tried again after 2, 4 and 8 seconds (not a 404 or 410: ImageChapter.fetchPages), and given PICTURE_MS: a picture server refuses one
       // now and then (mh160mh.com's answers 415 to about one picture in twenty, and sends it when asked again), or may hold a request open
-      const blobs = await ImageChapter.fetchPages(m.urls, (url, i) => pictureOf(url, i, m.urls.length, signal), { parallel: 2, onProgress: (done, all) => tell({ step: "loading", done, of: all }) });
+      const blobs = await ImageChapter.fetchPages(m.urls, (url, i) => pictureOf(url, i, m.urls.length, signal, open), { parallel: 2, onProgress: (done, all) => tell({ step: "loading", done, of: all }) });
       for (const blob of blobs) {
         if (signal.aborted) throw Object.assign(new Error("Stopped"), { stopped: true });
         originals.push(blob);
@@ -392,6 +394,45 @@
     toTab(tabId, { type: "comic:aheadState", ready, of: keys.length });
   }
 
+  // All of a chapter's pictures, for a site that puts them on the page a few at a time as it is scrolled (a rule's shown.each, comix.li: 3 of 109 when the page opens). The tab
+  // is left as the person has it: the chapter is read in a background tab of the site, scrolled through there (BookVisit.shown), and the pictures' addresses are the same in both.
+  const siteRule = (url) => (typeof RawSources !== "undefined" && url ? RawSources.ruleFor(url) : null);
+  const bareAt = (u) => String(u || "").split("#")[0];
+  const wholes = new Map(); // a chapter's address -> all its pictures (the last 12)
+  const keepWhole = (at, urls) => { wholes.delete(at); wholes.set(at, urls); while (wholes.size > 12) wholes.delete(wholes.keys().next().value); return urls; };
+  async function wholeOf(m) {
+    const want = (siteRule(m.referer) || {}).shown;
+    if (!want || !want.each) return m.urls;
+    const at = bareAt(m.referer);
+    if (m.fresh) wholes.delete(at); // (Translate again: looked for anew, too)
+    if (Number(m.of) > 0 && m.urls.length >= Number(m.of)) return keepWhole(at, m.urls);
+    if (wholes.has(at)) return wholes.get(at);
+    const r = await Promise.resolve(typeof BookVisit !== "undefined" ? BookVisit.shown(at, want) : ext.runtime.sendMessage({ type: "site:shown", url: at, want })).catch((e) => ({ ok: false, error: e && e.message }));
+    if (!r || !r.ok || !r.pictures || !r.pictures.length) throw new Error("The chapter's pictures could not be read" + (r && r.error ? ": " + r.error : ""));
+    return keepWhole(at, r.pictures.slice(0, 400));
+  }
+  const asks = new Map(); // tab -> the number of its last Translate or Stop: what was asked before it is not begun
+  const reading = new Set(); // the tabs whose chapter's pictures are being found
+  const askNow = (tabId) => { const n = (asks.get(tabId) || 0) + 1; asks.set(tabId, n); return n; };
+  async function translateWhole(m) {
+    const mine = askNow(m.tabId);
+    const want = (siteRule(m.referer) || {}).shown;
+    if (!want || !want.each) return translate(m);
+    const say = (msg) => { inLane(m.tabId, () => toTab(m.tabId, Object.assign({ type: "comic:progress" }, msg))); status(m.tabId, msg); };
+    reading.add(m.tabId);
+    try {
+      if (!wholes.has(bareAt(m.referer))) say({ step: "loading", done: 0, of: Number(m.of) || m.urls.length });
+      const urls = await wholeOf(m);
+      if (asks.get(m.tabId) !== mine) return;
+      await inLane(m.tabId, () => toTab(m.tabId, { type: "comic:urls", urls, at: bareAt(m.referer) }));
+      translate(Object.assign({}, m, { urls }));
+    } catch (e) {
+      if (asks.get(m.tabId) === mine) say({ step: "failed", error: String((e && e.message) || e) });
+    } finally {
+      if (asks.get(m.tabId) === mine) reading.delete(m.tabId);
+    }
+  }
+
   // The popup's Translate (or the tab gone on to a page, Translate ahead): the same pictures made already or being made are shown; else they are made now
   function translate(m) {
     const list = listOf(m.tabId);
@@ -411,6 +452,7 @@
     const tabId = m.tabId, list = listOf(tabId);
     const pages = m.pages.filter((p) => Array.isArray(p.pictures) && p.pictures.length && p.pictures.length <= 400);
     const keys = pages.map((p) => keyOf(p.pictures));
+    for (const p of pages) if (((siteRule(p.url) || {}).shown || {}).each) keepWhole(bareAt(p.url), p.pictures); // (read whole: the tab, once on that page, has a few of them)
     aheadKeys.set(tabId, keys);
     for (const w of list.slice()) {
       if (isShown(w) || keys.includes(w.key) || w.done) continue;
@@ -454,6 +496,7 @@
   }
   // Stop (the pill, the popup): all that is being made for the tab
   function stop(tabId) {
+    if (reading.delete(tabId)) { askNow(tabId); inLane(tabId, () => toTab(tabId, { type: "comic:progress", step: "stopped" })); status(tabId, { step: "stopped" }); }
     for (const w of (works.get(tabId) || []).slice()) {
       if (w.queued) { w.queued = false; remove(w); }
       else if (w.running) w.ac.abort();
@@ -541,7 +584,7 @@
   const okUrls = (urls) => Array.isArray(urls) && urls.length > 0 && urls.length <= 400 && urls.every((u) => typeof u === "string" && /^https?:\/\//.test(u));
   function translateChecked(m) {
     if (m.op !== "translate" || !Number.isInteger(m.tabId) || !Array.isArray(m.urls) || !m.urls.length || m.urls.length > 400 || !m.urls.every((u) => typeof u === "string")) return { error: "nothing to translate" };
-    translate(m);
+    translateWhole(m);
     return { ok: true };
   }
   function aheadChecked(m) {

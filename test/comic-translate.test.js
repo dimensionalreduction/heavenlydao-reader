@@ -669,4 +669,100 @@ const strip = (H, gutters, quiet) => {
   assert.strictEqual(CT.drawBody(sec, "p", { width: 100, style: "list", prompt: "ignored" }).prompt.split("\n")[0], "Translate the image with this:", "the plain list style keeps its own words");
 }
 
+// ---- how a piece of lettering looks (Lettered here on its own) ----
+{
+  // asked: each cutting with its text, in the languages
+  const body = CT.lookBody(["u1", "u2"], ["쾅", "하"], { from: "Korean", into: "French" }), said = body.messages[0].content.map((c) => c.text || c.image_url.url);
+  assert.ok(said[0].includes("Korean comic") && said[0].includes("French") && !/\{(comic|language|count)\}/.test(said[0]), "the languages are filled in: " + said[0].slice(0, 200));
+  assert.deepStrictEqual(said.slice(1), ['Picture 1: "쾅"', "u1", 'Picture 2: "하"', "u2"]);
+  // answered
+  const answer = (items) => ({ choices: [{ message: { content: JSON.stringify({ items }) } }] });
+  const looks = CT.readLooks(answer([{ n: 2, fill: ["#ff0000", "#800000"], edge: "#FFFFFF", tilt: 70, hand: "brush" }, { n: 1, fill: "#102030", edge: null, tilt: "x", hand: "chalk" }, { n: 3, art: true, fill: ["#000000"] }, { n: 4, fill: ["red"] }, { n: 9, fill: ["#000000"] }]), 5);
+  assert.deepStrictEqual(looks, [{ fill: [[16, 32, 48], [16, 32, 48]], edge: null, tilt: 0, hand: "type" }, { fill: [[255, 0, 0], [128, 0, 0]], edge: [255, 255, 255], tilt: 45, hand: "brush" }, { art: true }, null, null], JSON.stringify(looks));
+  assert.deepStrictEqual(CT.readLooks({ choices: [{ message: { content: "sorry" } }] }, 2), [null, null], "an answer that is none leaves them as plain text");
+  // a sound said again and again: a row for each time
+  assert.deepStrictEqual(CT.soundRows("Taptaptap"), ["Tap", "Tap", "Tap"]);
+  assert.deepStrictEqual(CT.soundRows("Crack-crack!"), ["Crack", "crack!"]);
+  assert.deepStrictEqual(CT.soundRows("WHOOSH"), ["WHOOSH"]);
+  assert.deepStrictEqual(CT.soundRows("Haha!"), ["Ha", "Ha!"]);
+
+  // the letters of a look, found over art: a stroke of 14 x 100, red at its top and darker to its foot, a white outline of 4 round it, on a blue-and-grey art of stripes
+  const w = 160, h = 160;
+  const page = (more = () => {}) => {
+    const d = new Uint8ClampedArray(w * h * 4);
+    const put = (x, y, v) => d.set([...v, 255], (y * w + x) * 4);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) put(x, y, x % 8 < 4 ? [60, 80, 150] : [110, 110, 120]);
+    for (let y = 26; y < 134; y++) for (let x = 66; x < 88; x++) put(x, y, [255, 255, 255]);
+    for (let y = 30; y < 130; y++) for (let x = 70; x < 84; x++) put(x, y, [Math.round(230 - 1.3 * (y - 30)), 20, 20]);
+    more(put);
+    return d;
+  };
+  const red = { fill: [[230, 20, 20], [165, 20, 20]], edge: [255, 255, 255] }, line = [{ x0: 64, y0: 40, x1: 90, y1: 120 }]; // (the finder's box is a part of it, and the shading goes on past the darker colour given)
+  const got = CT.lettersOfLook(page(), w, h, line, red, true, true);
+  assert.ok(got && got.bbox.x0 === 70 && got.bbox.x1 === 84 && got.bbox.y0 === 30 && got.bbox.y1 === 130, "the whole stroke, out of its box and down to its dark foot: " + JSON.stringify(got && got.bbox));
+  assert.strictEqual(got.area, 14 * 100);
+  assert.ok(got.mask[27 * w + 67] && !got.mask[27 * w + 50], "its outline goes with it, the art does not");
+  assert.ok(got.rest < 0.02, "nothing of it is left: " + got.rest);
+  // a second stroke of the same colour past the lines, by itself: not this one's
+  const two = CT.lettersOfLook(page((put) => { for (let y = 20; y < 60; y++) for (let x = 130; x < 150; x++) put(x, y, [200, 20, 20]); }), w, h, line, red, true, true);
+  assert.ok(two && two.bbox.x1 === 84, "a drawn thing of the same colour is left: " + JSON.stringify(two && two.bbox));
+  // colours that are not there: nothing is found, so nothing is taken out
+  assert.strictEqual(CT.lettersOfLook(page(), w, h, line, { fill: [[20, 240, 20], [20, 240, 20]], edge: null }, true), null);
+  // a stroke that runs out of the region is not whole; one whose outline was taken for the letters leaves the rest of itself
+  const cut = CT.lettersOfLook(page((put) => { for (let y = 60; y < 74; y++) for (let x = 70; x < w; x++) put(x, y, [195, 20, 20]); }), w, h, line, red, true);
+  assert.ok(!cut || cut.rest > 0.05, "cut off by the region: " + (cut && cut.rest));
+
+  // the tilt of printed text: rows of small letters, turned
+  const turned = (deg, rows) => {
+    const core = new Uint8Array(400 * 200), t = (deg * Math.PI) / 180;
+    for (let r = 0; r < rows; r++) for (let u = -150; u < 150; u++) for (let v = -5; v < 5; v++) {
+      if (((u % 14) + 14) % 14 > 8) continue; // (the gaps between letters)
+      const y0 = (r - (rows - 1) / 2) * 24 + v, x = Math.round(200 + u * Math.cos(t) + y0 * Math.sin(t)), y = Math.round(100 - u * Math.sin(t) + y0 * Math.cos(t));
+      if (x >= 0 && y >= 0 && x < 400 && y < 200) core[y * 400 + x] = 1;
+    }
+    return CT.tiltOf(core, 400, 200);
+  };
+  for (const deg of [12, -9]) assert.ok(Math.abs(turned(deg, 3) - deg) <= 1, deg + " degrees, measured " + turned(deg, 3));
+  assert.strictEqual(turned(0, 3), 0, "level");
+}
+
+// ---- text set down the page (Lettered here on its own): how big its letters are, and how far its bubble goes ----
+{
+  const line = (x0, y0, x1, y1) => ({ x0, y0, x1, y1 }), of = (lines, text = "一\n二") => CT.columnOf({ lines, text });
+  assert.strictEqual(of([line(60, 0, 88, 200), line(20, 0, 48, 160)]), 28, "two columns, 28 wide");
+  assert.strictEqual(of([line(60, 0, 88, 200), line(90, 0, 101, 190), line(20, 0, 48, 160)]), 28, "their furigana is not what they are sized by");
+  assert.strictEqual(of([line(0, 0, 200, 30), line(0, 40, 180, 70)]), 0, "text set across has none");
+  assert.strictEqual(of([]), undefined, "no lines: not known");
+  // a caption of narrow columns that the finder cut up in every direction, read as one row
+  assert.strictEqual(of([line(0, 0, 43, 58), line(0, 60, 102, 89), line(0, 90, 79, 116), line(110, 0, 137, 91), line(110, 95, 141, 119)], "一二三"), 27);
+  // the size: by that, whatever the letters' box looks like (three columns side by side are as wide as they are tall, and were sized at 48)
+  const box = { bbox: { x0: 0, y0: 0, x1: 100, y1: 110 }, lines: 5, columns: 3 };
+  assert.ok(Math.abs(CT.letterSize(box, 3, 28).size - 26.6) < 1e-9 && CT.letterSize(box, 3, 28).vertical);
+  assert.ok(Math.abs(CT.letterSize(box, 3, 100).size - (100 / 3) * 0.95) < 1e-9, "one line of the finder's round all three columns");
+  assert.ok(!CT.letterSize({ bbox: { x0: 0, y0: 0, x1: 60, y1: 280 }, lines: 14, columns: 1 }, 14, 0).vertical, "a tall list known to be set across is not taken for columns");
+
+  // two texts on one white: each has its side of it
+  const w = 100, h = 60, area = new Uint8Array(w * h).fill(1);
+  CT.halfWay(area, w, h, { x0: 10, y0: 10, x1: 30, y1: 50 }, [{ x0: 60, y0: 10, x1: 80, y1: 50 }], 8);
+  assert.ok(area[30 * w + 44] && !area[30 * w + 46] && !area[30 * w + 90], "up to half way to the one beside it");
+  assert.ok(area[0 * w + 90], "and past it above, where it is not");
+  const over = new Uint8Array(w * h).fill(1);
+  CT.halfWay(over, w, h, { x0: 10, y0: 4, x1: 90, y1: 20 }, [{ x0: 10, y0: 40, x1: 90, y1: 56 }], 8);
+  assert.ok(over[29 * w + 50] && !over[31 * w + 50], "the same with one under it");
+
+  // an oval bubble filled by its text: its outline is inside the letters' box, at the corners, but not close to any letter
+  const W = 220, H = 160, d = new Uint8ClampedArray(W * H * 4), put = (x, y, v) => d.set([v, v, v, 255], (y * W + x) * 4);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const r = ((x - 110) / 80) ** 2 + ((y - 80) / 52) ** 2; put(x, y, r < 1 ? 255 : r < 1.08 ? 0 : 90 + ((x * 7 + y * 13) % 60)); }
+  for (const [y, half] of [[42, 24], [66, 56], [90, 56], [112, 24]]) for (let x = 110 - half; x + 8 <= 110 + half; x += 14) for (let j = 0; j < 10; j++) for (let i = 0; i < 8; i++) put(x + i, y + j, 0);
+  const got = CT.letters(d, W, H, { x0: 50, y0: 38, x1: 170, y1: 126 });
+  assert.ok(got.mask && !got.plain && got.around >= 0.94, "plain close round its letters: " + JSON.stringify([got.plain, got.around]));
+
+  // a box in a box (回), beside other letters: the inner one touches only paper the outer one encloses
+  const page = new Uint8ClampedArray(200 * 80 * 4).fill(255), box2 = (x0, y0, n, t) => { for (let y = y0; y < y0 + n; y++) for (let x = x0; x < x0 + n; x++) if (x < x0 + t || y < y0 + t || x >= x0 + n - t || y >= y0 + n - t) page.set([0, 0, 0, 255], (y * 200 + x) * 4); };
+  box2(20, 25, 30, 3); box2(29, 34, 12, 3);
+  for (const x of [64, 100, 136]) box2(x, 30, 20, 10); // (solid)
+  const inner = (text) => CT.letters(page, 200, 80, { x0: 16, y0: 21, x1: 160, y1: 59 }, text).mask[40 * 200 + 30];
+  assert.deepStrictEqual([inner({}), inner({ nested: true })], [0, 1], "the inner box goes with the outer one, where that is asked");
+}
+
 console.log("comic-translate: ok");

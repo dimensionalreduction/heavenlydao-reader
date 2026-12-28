@@ -8,7 +8,7 @@ site the translation site's "Raw" link can lead to.
 |---|---|
 | `_generated.js` | every site WebToEpub has a parser for (526 of them), **made by `node tools/gen-sources.js`** from `reference/WebToEpub/plugin/js/parsers/`. Do not edit it by hand. |
 | `families.js` | the chapter lists of **families of sites that share a layout** (NovelFull's 36 domains, Readwn's 22, LightNovelWorld's 14, 88xiaoshuo, Fictioneer, FreeWebNovel/Novellive, NovelOnlineFree, Novelbin, Ranobes). Their parsers count pages up, build an address or read a list from a script, which the generator does not guess at, so each is written out once here and added (`RawSources.extend`) to every site the generator found for that parser (`RawSources.hostsOf("NovelfullParser")`), keeping the text selector and book details it read. |
-| `<site>.js` | a site that needed more than the generator could read, or that was checked by hand. Loaded after `_generated.js`, so it replaces that site's entry. `asurascans.com.js` is a comics site: its pages are Astro, the chapter list, the pictures and the next / previous links are read from the page's own data (`RawSources.helpers.astroProps`), and `pictures: true` says its chapters are pictures. |
+| `<site>.js` | a site that needed more than the generator could read, or that was checked by hand. Loaded after `_generated.js`, so it replaces that site's entry. `asurascans.com.js` is a comics site: its pages are Astro, the chapter list, the pictures and the next / previous links are read from the page's own data (`RawSources.helpers.astroProps`), and `pictures: true` says its chapters are pictures. `manhuarm.com.js` is a comics site too, plain data: its pictures have empty bubbles, and `words` says where the page has the words that go on them. |
 
 The engine (`../raw-sources.js`) holds only the logic. The build joins it with every file here into the one `raw-sources.js` the extension
 loads, and adds each listed site to the manifests' permissions, so adding a site is adding a file, nothing else.
@@ -50,6 +50,12 @@ Only `selector` is required (unless the rule has `fromHtml`, below). What each f
 | `book.titleDrop` | `removeChildElementsMatchingSelector(title, ...)` | elements inside the title that are not part of it (ranobes.top's original-language subtitle) |
 | `parser` | | the WebToEpub class the rule was made from (the generator adds it); `RawSources.hostsOf(name)` finds the sites of one |
 | `toc.url(address)` | (WebToEpub starts from the list page, we start from a chapter) | the list page from any address of the novel; without it the page is found through the chapter's own "目录" / "Table of Contents" link |
+| `toc.listUrl` | | the same as data: `{ match, to }`, a pattern for any address of the novel and the list page's address made from it (`$1`), as a rule a person adds says it. Prefer it to a function |
+| `images`, `pictures`, `words` | | a comics site: its pictures' `<img>` elements, that its chapters are pictures, and (when their bubbles are empty and the page lays the words over them) where the words are in the page's data; see the top of `../user-rules.js` and `manhuarm.com.js` |
+| `shown`, `toc.shown` | | the chapters, or the list, are read from their page as a tab of the site shows it, for a page whose script gets them in a way only the page can: `{ images, scroll: true, each }`, and `true` with `toc.list` a selector; `comix.li.js` |
+| `toc.pages: { button }` | | with `toc.shown`: a bar of buttons with no addresses, the next one pressed in the tab |
+| `toc.once`, `toc.by` | | a chapter is in the list once for each group that uploads it: one of each is kept; `by` is a selector for the group's name in the chapter's row |
+| `openPictures` | | the pictures' servers let anyone read them and refuse the site's page as `Referer`: asked for without one, without cookies, and without asking the browser to allow each server |
 | `next(doc, url)` | `walkPagesOfChapter` / `moreChapterTextUrl` | a chapter split over several pages: the address of the next page of the same chapter |
 | `clean(box)` | `customRawDomToContentStep` | clean-up a selector cannot express |
 | `fromHtml(html, url)` | (a parser that decodes the page itself) | a site whose text is not in the page's elements (encrypted, built by a script): it gives `{ text }` from the page's HTML; see `tomatomtl.com.js` |

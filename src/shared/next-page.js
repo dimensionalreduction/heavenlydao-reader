@@ -42,6 +42,16 @@ var NextPage = (function () {
     return out;
   }
 
+  // the next chapter a page names for MAL-Sync, a reading tracker, where its Next is a button with no address (comix.li; raw-sources.js syncedNext, which is not in every page)
+  function synced(doc) {
+    try {
+      const d = JSON.parse(doc.querySelector("script#syncData").textContent);
+      return d.page === "chapter" && typeof d.next_chapter_url === "string" ? d.next_chapter_url : "";
+    } catch (e) {
+      return "";
+    }
+  }
+
   function find(doc, baseUrl) {
     if (!doc || !baseUrl) return "";
     // a site whose rule says where its next chapter is (raw-sources.js, where it is loaded): that, or none when the rule has a next of its own (a site that splits
@@ -61,6 +71,8 @@ var NextPage = (function () {
       const u = el && address(el.getAttribute("href") || "", baseUrl);
       if (u) return u;
     }
+    const named = address(synced(doc), baseUrl);
+    if (named) return named;
     const links = [...doc.querySelectorAll("a[href]")];
     // a link to this page's address with its page or chapter number one more
     const wanted = plusOne(baseUrl);

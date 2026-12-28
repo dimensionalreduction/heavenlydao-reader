@@ -144,7 +144,7 @@
     if (had.json && had.json.by) toc.json.by = had.json.by;
     if (had.pages && had.pages.url && had.pages.kind === toc.pages.kind) toc.pages.url = had.pages.url;
     if (loaded.parts === true) spec.parts = true;
-    for (const f of ["under", "sections"]) if (loaded[f]) spec[f] = loaded[f];
+    for (const f of ["under", "sections", "words"]) if (loaded[f]) spec[f] = loaded[f];
     if (val("shown")) spec.shown = true;
     if (val("scroll")) spec.scroll = true;
     if (val("turn")) spec.turn = val("turn");
@@ -394,7 +394,14 @@
           if (!urls.length && rule.picturesFromHtml) urls = rule.picturesFromHtml(page.html, page.url);
           if (!urls.length && !rule.images) return say("Nothing found: the page's script has no list of pictures in " + v.spec.scriptPictures.name + (v.spec.scriptPictures.base64 ? " (read as base64)" : "") + ".\nCheck the name, or whether the site needs you to be logged in.");
           if (!urls.length) return say("Nothing found: the page has no pictures matching " + v.spec.images + ".\nCheck the selector, or whether the site needs you to be logged in.");
-          return say(urls.length + " pictures.\n\n" + [...urls.slice(0, 3), urls.length > 6 ? "…" : "", ...urls.slice(3).slice(-3)].filter((u) => u !== "").join("\n"));
+          let laid = "";
+          if (rule.words) { // (the words laid over them: picture-words.js)
+            const words = PictureWords.over(rule.words, rule.junkLines);
+            words.add(page.html, urls);
+            try { words.check(urls); } catch (e) { return say(urls.length + " pictures, but " + e.message + "."); }
+            laid = ", and " + urls.reduce((n, u) => n + words.of(u).length, 0) + " texts to lay over them";
+          }
+          return say(urls.length + " pictures" + laid + ".\n\n" + [...urls.slice(0, 3), urls.length > 6 ? "…" : "", ...urls.slice(3).slice(-3)].filter((u) => u !== "").join("\n"));
         }
         const text = RawSources.textOf(page.doc, rule);
         if (!text) return say("Nothing found: the page has no element matching " + v.spec.selector + ".\nCheck the selector, or whether the site needs you to be logged in.");

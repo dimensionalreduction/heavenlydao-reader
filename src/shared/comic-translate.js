@@ -54,6 +54,7 @@
   // split to one bubble at a time); at 3 the whole, its halves, their halves and their halves again (opts.retries changes it). What is still refused is left as it was.
   const MAX_RETRIES = 3;
   const FIND_AT_ONCE = 4; // (where the text is from a vision model: a chunk a request)
+  const WIDTH_FROM = 4; // (a chapter still downloading: the strip's width is the commonest of this many pictures)
 
   // ---------- where the strip can be cut ----------
   function flatRows(data, width, height) {
@@ -103,14 +104,20 @@
     return best;
   }
 
-  function chunks(flat, width) {
+  const chunks = (flat, width) => chunksFrom(flat, width, 0, true).list;
+  // The chunks from row y0 on -> { list, next (the row the one after them begins at) }. ended false: more rows are to come (a chapter still downloading), and only the
+  // chunks that those cannot change are given: the same cuts, one by one, as those of the whole strip. A chunk is known when its window and the blank rows that reach into
+  // it are all here (how long a gutter is says where it is cut).
+  function chunksFrom(flat, width, y0, ended) {
     const H = flat.length;
     const runs = gutters(flat, width);
     const minH = Math.round(width * MIN_CHUNK), maxH = Math.round(width * MAX_CHUNK), overlap = Math.round(width * OVERLAP);
     const out = [];
-    let y0 = 0;
+    let known = H; // (the rows before the blank ones at the end, which may go on)
+    if (!ended) while (known > 0 && flat[known - 1] >= BLANK) known--;
     while (y0 < H) {
-      if (H - y0 <= maxH) { out.push({ y0, y1: H, cut: "end" }); break; }
+      if (!ended && known <= y0 + maxH + 1) break;
+      if (H - y0 <= maxH) { out.push({ y0, y1: H, cut: "end" }); y0 = H; break; }
       const lo = y0 + minH, hi = y0 + maxH;
       // a gutter that reaches into the window: any of its rows is a clean cut; the longest (up to 200 rows: longer is no cleaner), the later on a tie
       const reach = runs.filter(([a, b]) => b > lo && a < hi);
@@ -126,7 +133,7 @@
         y0 = cut - overlap;
       }
     }
-    return out;
+    return { list: out, next: y0 };
   }
 
   // the rows of a chunk whose items are kept from it: between the middles of its overlaps with its neighbours
@@ -232,6 +239,165 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     return { model: opts.model || READ_MODEL, messages: [{ role: "user", content }], response_format: { type: "json_object" }, reasoning: { effort: "low" }, usage: { include: true } };
   }
 
+  // ---------- how a piece of lettering looks (Lettered here on its own: opts.draw false) ----------
+  // A sound effect, and text over art, is lettered here in its own colours and turned as it was. Asked with the reading (2026-12-28) the look came out wrong as often as right and
+  // the reading worse; asked of each piece alone, cut out and enlarged, the colours were right but for a few (60 looked at: manhwa, manhua, manga). The tilt of printed text is measured (tiltOf).
+  const LOOK_SIDE = 512, LOOK_AT_ONCE = 24; // each cutting's longer side in pixels; pieces in one request
+  const LOOK_TEXT = `Each picture is cut from a page of a {comic} round one piece of lettering; its text is given with it. Say how that lettering looks, so that {language} can be set in its place the same way. Look at the letters themselves, not at the art behind them. Return one item for each picture:
+- "n": the picture's number
+- "fill": the colour inside the letters: ["#rrggbb" at their top, "#rrggbb" at their foot] (the same twice for one colour)
+- "edge": the colour of the outline or glow right round the letters, "#rrggbb", or null when they have none
+- "tilt": how far the line the letters stand on is turned, in degrees: 0 level, above 0 climbing to the right, below 0 falling to the right; -45 to 45
+- "hand": "type", "brush" or "handwriting"
+- "art": true when there is no lettering there, only drawn lines; else false`;
+  function lookBody(pictures, texts, opts = {}) {
+    const content = [{ type: "text", text: fillText(LOOK_TEXT, promptVars(pictures.length, opts)) + `\nAnswer with JSON only: {"items": [...]}` }];
+    pictures.forEach((url, i) => content.push({ type: "text", text: "Picture " + (i + 1) + ": " + JSON.stringify(texts[i]) }, { type: "image_url", image_url: { url } }));
+    return { model: opts.model || READ_MODEL, messages: [{ role: "user", content }], response_format: { type: "json_object" }, reasoning: { effort: "low" }, usage: { include: true } };
+  }
+  const rgbOf = (v) => { const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(v || "").trim()); return m ? [1, 2, 3].map((k) => parseInt(m[k], 16)) : null; };
+  // -> for each picture asked about: { fill: [rgb, rgb], edge: rgb or null, tilt, hand } , { art: true }, or null (not answered)
+  function readLooks(answer, count) {
+    const data = parseJson(readText(answer)), out = new Array(count).fill(null);
+    for (const it of data && Array.isArray(data.items) ? data.items : []) {
+      const k = Math.round(Number(it && it.n)) - 1;
+      if (!(k >= 0 && k < count)) continue;
+      if (it.art === true) { out[k] = { art: true }; continue; }
+      const fill = (Array.isArray(it.fill) ? it.fill : [it.fill]).map(rgbOf).filter(Boolean);
+      if (!fill.length) continue;
+      out[k] = { fill: [fill[0], fill[1] || fill[0]], edge: rgbOf(it.edge), tilt: Math.max(-45, Math.min(45, Number(it.tilt) || 0)), hand: ["type", "brush", "handwriting"].includes(it.hand) ? it.hand : "type" };
+    }
+    return out;
+  }
+
+  // How far a pixel is from the colours between a and b (the largest channel difference from the nearest of them)
+  function offShade(d, i, a, b) {
+    let t = 0, n = 0;
+    for (let c = 0; c < 3; c++) { t += (d[i + c] - a[c]) * (b[c] - a[c]); n += (b[c] - a[c]) ** 2; }
+    t = n ? Math.max(0, Math.min(1, t / n)) : 0;
+    return Math.max(Math.abs(d[i] - a[0] - t * (b[0] - a[0])), Math.abs(d[i + 1] - a[1] - t * (b[1] - a[1])), Math.abs(d[i + 2] - a[2] - t * (b[2] - a[2])));
+  }
+  // The letters of a known look in region data (w x h): the groups of its fill colours in the item's lines (own), those a drawn thing of the same colour makes left out (they run on past
+  // the lines, or have none of the outline's colour round them). big (a sound effect): a letter is followed out of its line's box, as the finder often boxes a part of it only. -> { core, mask (with the outline and the soft edges), bbox, area, rest } or null when the letters cannot be told from the art. rest: restOf
+  function lettersOfLook(data, w, h, own, look, big = false, follow = false) {
+    const N = w * h, zone = new Uint8Array(N);
+    let room = 0;
+    for (const l of own) {
+      const g = Math.max(4, Math.round(Math.min(l.x1 - l.x0, l.y1 - l.y0) * (big ? 0.3 : 0.2)));
+      const zx0 = Math.max(0, Math.floor(l.x0 - g)), zx1 = Math.min(w, Math.ceil(l.x1 + g));
+      if (zx1 > zx0) for (let y = Math.max(0, Math.floor(l.y0 - g)); y < Math.min(h, Math.ceil(l.y1 + g)); y++) zone.fill(1, y * w + zx0, y * w + zx1);
+    }
+    for (let p = 0; p < N; p++) room += zone[p];
+    if (!room) return null;
+    const [a, b] = look.fill, edge = look.edge;
+    const off = (p) => offShade(data, p * 4, a, b), step = (p, q) => Math.max(Math.abs(data[p * 4] - data[q * 4]), Math.abs(data[p * 4 + 1] - data[q * 4 + 1]), Math.abs(data[p * 4 + 2] - data[q * 4 + 2]));
+    const nearEdge = (p, t) => edge && Math.max(Math.abs(data[p * 4] - edge[0]), Math.abs(data[p * 4 + 1] - edge[1]), Math.abs(data[p * 4 + 2] - edge[2])) <= t;
+    for (const T of [64, 44, 28]) {
+      const ink = new Uint8Array(N), core = new Uint8Array(N), seen = new Uint8Array(N), stack = [];
+      for (let p = 0; p < N; p++) if (big || zone[p]) { const f = off(p); if (f <= T && !(edge && f > 30 && nearEdge(p, 30))) ink[p] = 1; }
+      let kept = 0, cut = false, rims = 0, edged = 0, x0 = w, x1 = 0, y0 = h, y1 = 0;
+      for (let p0 = 0; p0 < N; p0++) {
+        if (!ink[p0] || seen[p0] || !zone[p0]) continue;
+        const group = [];
+        let out = 0, rim = 0, lined = 0, inside = 0, gx0 = w, gx1 = 0, gy0 = h, gy1 = 0;
+        seen[p0] = 1; stack.push(p0);
+        while (stack.length) {
+          const p = stack.pop(), x = p % w, y = (p - x) / w;
+          group.push(p);
+          inside += zone[p];
+          if (x < gx0) gx0 = x; if (x > gx1) gx1 = x; if (y < gy0) gy0 = y; if (y > gy1) gy1 = y;
+          let side = false;
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx, ny = y + dy;
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h) { side = true; out++; continue; }
+            const q = ny * w + nx;
+            if (follow && !ink[q] && step(p, q) <= 24 && off(q) <= T * 2.2 && !nearEdge(q, 30)) ink[q] = 1; // (a brush stroke is often darker at its end than the colours given: followed while it changes little by little)
+            if (ink[q]) { if (!seen[q]) { seen[q] = 1; stack.push(q); } } else { if (!big && !zone[q] && off(q) <= T) out++; side = true; }
+          }
+          if (side) {
+            rim++;
+            if (edge) { let hit = false; for (const [dx, dy] of [[3, 0], [-3, 0], [0, 3], [0, -3], [2, 2], [-2, -2], [2, -2], [-2, 2]]) { const nx = x + dx, ny = y + dy; if (nx >= 0 && ny >= 0 && nx < w && ny < h && nearEdge(ny * w + nx, 70)) { hit = true; break; } } if (hit) lined++; }
+          }
+        }
+        if (group.length < 5) continue;
+        // (runs on outside: art; no outline round it: art)
+        if ((big ? out > rim * 0.08 || inside < group.length * 0.4 : out > rim * 0.35) || (edge && group.length > 40 && lined < rim * 0.3)) continue;
+        if (big && out) cut = true;
+        for (const p of group) { core[p] = 1; const x = p % w, y = (p - x) / w; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+        kept += group.length; rims += rim; edged += lined;
+      }
+      if (kept < room * 0.03 || kept > room * 0.6) continue;
+      // the outline and the glow: out from the letters while the colour is the outline's (or, near the letters, anything), then 2 more for the soft edge
+      const size = Math.max(8, Math.min(y1 - y0 + 1, x1 - x0 + 1)), line = Math.min(...own.map((l) => Math.min(l.x1 - l.x0, l.y1 - l.y0)));
+      const reach = edge ? Math.max(3, Math.round(size * (big ? 0.035 : 0.1))) : big ? 1 : Math.max(1, Math.min(3, Math.round(line * 0.07)));
+      let mask = Uint8Array.from(core), ring = [];
+      for (let p = 0; p < N; p++) if (core[p]) ring.push(p);
+      for (let k = 0; k < reach + 2; k++) {
+        const next = [];
+        for (const p of ring) {
+          const x = p % w, y = (p - x) / w;
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx, ny = y + dy;
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+            const q = ny * w + nx;
+            if (mask[q] || (edge && k >= 2 && k < reach && !nearEdge(q, 90))) continue;
+            mask[q] = 1; next.push(q);
+          }
+        }
+        ring = next.length ? next : ring;
+      }
+      return { core, mask, area: kept, lined: edge ? edged / Math.max(1, rims) : 1, bbox: { x0, y0, x1: x1 + 1, y1: y1 + 1 }, rest: cut ? 1 : restOf(data, w, h, mask, core, look) }; // (cut: a letter runs out of the region)
+    }
+    return null;
+  }
+  // What of the letters is still round the mask, 0 to 1: the part of its rim beside which, 3 pixels out, the colour of the letter just inside (or the outline's) goes on and then ends
+  // (a stroke or an outline that was not found; one that goes on for 12 is the art's or the page's own colour)
+  function restOf(data, w, h, mask, core, look) {
+    const off = (p, v, o) => Math.max(Math.abs(data[p * 4] - v[o]), Math.abs(data[p * 4 + 1] - v[o + 1]), Math.abs(data[p * 4 + 2] - v[o + 2]));
+    let rim = 0, rest = 0;
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+      if (!mask[y * w + x]) continue;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        if (mask[(y + dy) * w + x + dx]) continue;
+        const near = (y + 3 * dy) * w + x + 3 * dx, fx = x + 12 * dx, fy = y + 12 * dy, far = fy * w + fx;
+        if (fx < 0 || fy < 0 || fx >= w || fy >= h || mask[near]) continue;
+        rim++;
+        let ink = -1;
+        for (let k = 0; k < 24 && ink < 0; k++) { const ix = x - k * dx, iy = y - k * dy; if (ix < 0 || iy < 0 || ix >= w || iy >= h) break; if (core[iy * w + ix]) ink = iy * w + ix; }
+        const goes = (v, o) => off(near, v, o) <= 48 && off(far, v, o) > 48;
+        if ((ink >= 0 && goes(data, ink * 4)) || (look.edge && goes(look.edge, 0))) rest++;
+      }
+    }
+    return rim ? rest / rim : 0;
+  }
+  // How far printed text is turned, in degrees (above 0: climbing to the right), from its letters: the angle at which their rows are sharpest (the rows' counts, squared and added, are
+  // largest when every row is all letters or all gap). 0 when turning them makes little difference (one word, a sound effect)
+  function tiltOf(core, w, h, most = 40) {
+    const pts = [];
+    let n = 0;
+    for (let p = 0; p < w * h; p++) if (core[p]) n++;
+    const step = Math.max(1, Math.floor(n / 5000));
+    for (let p = 0, i = 0; p < w * h; p++) if (core[p] && i++ % step === 0) pts.push([p % w, Math.floor(p / w)]);
+    if (pts.length < 40) return 0;
+    const score = (deg) => {
+      const t = (deg * Math.PI) / 180, s = Math.sin(t), c = Math.cos(t), rows = new Map();
+      for (const [x, y] of pts) { const r = Math.round((x * s + y * c) / 2); rows.set(r, (rows.get(r) || 0) + 1); }
+      let sum = 0;
+      for (const v of rows.values()) sum += v * v;
+      return sum;
+    };
+    const level = score(0);
+    let best = 0, top = level;
+    for (let d = -most; d <= most; d++) { const v = score(d); if (v > top) { top = v; best = d; } }
+    for (let d = best - 0.75; d <= best + 0.75; d += 0.25) { const v = score(d); if (v > top) { top = v; best = d; } }
+    return Math.abs(best) >= 1.5 && top > level * 1.12 ? best : 0;
+  }
+  // A sound effect's English in rows: a sound said again and again is a row for each time ("Taptaptap" -> TAP TAP TAP), else its own words
+  function soundRows(en) {
+    const words = String(en).trim().split(/[\s-]+/).filter(Boolean).flatMap((word) => { const m = /^([a-z]{2,5}?)\1+([!?.…~]*)$/i.exec(word); if (!m) return [word]; const n = (word.length - m[2].length) / m[1].length; return Array.from({ length: n }, (_, i) => m[1] + (i === n - 1 ? m[2] : "")); });
+    return words;
+  }
+
   const KINDS = ["speech", "thought", "narration", "screen", "sfx"];
   // A reading answer's text; an empty one says why, for the log (a provider that stopped it: Gemini's "content_filter", a cut-off "length")
   function readText(answer) {
@@ -288,8 +454,9 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
   const detectSideOf = (W) => Math.min(DETECT_SIZE, Math.ceil((W * detectScale(W)) / 32) * 32);
 
   // the strip's square tiles: a width tall, three quarters of a width apart, the last ending at the strip's end
+  const tileStep = (W) => Math.max(1, Math.round(W * DETECT_STEP));
   function tilesOf(W, H) {
-    const out = [], step = Math.max(1, Math.round(W * DETECT_STEP));
+    const out = [], step = tileStep(W);
     for (let y = 0; ; y += step) {
       const y0 = Math.min(y, Math.max(0, H - W));
       out.push(y0);
@@ -829,7 +996,7 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
       const gx = (minx + maxx) / 2, gy = (miny + maxy) / 2, at = (b) => gx >= b.x0 - 2 && gx < b.x1 + 2 && gy >= b.y0 - 2 && gy < b.y1 + 2;
       const mine = own.length ? own.some(at) : null, theirs = !mine && others.some(at);
       if (mine !== null) { inBox = mine; inMiddle = mine; }
-      groups.push({ minx, maxx, miny, maxy, inBox, inMiddle, sea: main ? main[0] : -1, ok: !theirs && !edge && maxx - minx < w * 0.8 && maxy - miny < h * 0.8 });
+      groups.push({ minx, maxx, miny, maxy, inBox, inMiddle, sea: main ? main[0] : -1, seas: around, ok: !theirs && !edge && maxx - minx < w * 0.8 && maxy - miny < h * 0.8 });
       keep.push(false);
     }
     // the groups that touch the box, then any group in the same paper beside a kept one (on its line within a letter and a half, or on the next line within
@@ -837,9 +1004,12 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     // (the paper is the one round the letters in the box's middle; with none there, round any in the box)
     const seeds = groups.filter((g) => g.ok && g.inMiddle).length ? groups.filter((g) => g.ok && g.inMiddle) : groups.filter((g) => g.ok && g.inBox);
     const seas = new Set(seeds.map((g) => g.sea));
+    // (text.nested: the paper a kept letter encloses is letters' paper too. The inner box of 回 has none of the bubble's round it, and stayed in the bubble)
+    const enclosed = (g) => { let more = false; if (text.nested) for (const v of g.seas.keys()) if (!seas.has(v) && !seaOut.has(v) && seaSize.get(v) <= (g.maxx - g.minx) * (g.maxy - g.miny)) { seas.add(v); more = true; } return more; };
     groups.forEach((g, i) => { keep[i] = g.ok && g.inBox && seas.has(g.sea); });
     for (let changed = true; changed; ) {
       changed = false;
+      groups.forEach((g, i) => { if (keep[i] && enclosed(g)) changed = true; });
       groups.forEach((g, i) => {
         if (keep[i] || !g.ok || !seas.has(g.sea)) return;
         const gh = g.maxy - g.miny + 1;
@@ -875,6 +1045,18 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
       other++;
       if (near(data, p * 4, paper, TOLERANCE)) flatN++;
     }
+    // the same close round the letters only (within 6 of them): an oval bubble filled by its text has its outline inside the letters' box, at the corners, and is as plain
+    let ring = 0, clean = 0;
+    const seen = new Uint8Array(N);
+    for (let p = 0; p < N; p++) if (core[p]) {
+      const x = p % w, y = (p - x) / w;
+      for (const [dx, dy] of [[-6, 0], [6, 0], [0, -6], [0, 6], [-4, -4], [4, -4], [-4, 4], [4, 4]]) {
+        const nx = x + dx, ny = y + dy, q = ny * w + nx;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h || mask[q] || seen[q]) continue;
+        seen[q] = 1; ring++;
+        if (near(data, q * 4, paper, TOLERANCE)) clean++;
+      }
+    }
     // the letters' colour: the middle one of the pixels most unlike the paper
     const strong = [];
     for (let p = 0; p < N; p++) if (core[p]) { const i = p * 4; strong.push([Math.max(Math.abs(data[i] - paper[0]), Math.abs(data[i + 1] - paper[1]), Math.abs(data[i + 2] - paper[2])), data[i], data[i + 1], data[i + 2]]); }
@@ -909,15 +1091,19 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
       for (let y = y0; y <= y1 && !has && x <= x1; y++) if (core[y * w + x]) has = true;
       if (has) { if (gap >= 2) columns++; gap = 0; } else gap++;
     }
-    return { found: { lines, columns, plain: other > 0 && flatN / other >= 0.95 && lettered < (bx1 - bx0) * (by1 - by0) * 0.55, paper, ink: inkColour, mask, area, open, bbox: { x0, y0, x1: x1 + 1, y1: y1 + 1 } }, round };
+    return { found: { lines, columns, around: ring ? clean / ring : 0, plain: other > 0 && flatN / other >= 0.95 && lettered < (bx1 - bx0) * (by1 - by0) * 0.55, paper, ink: inkColour, mask, area, open, bbox: { x0, y0, x1: x1 + 1, y1: y1 + 1 } }, round };
   }
 
   // About how big the old letters were (px), for the English to be sized by: text across the page is as tall as a line (the letters' height over their lines); text set down the page
   // (a tall narrow box of a few columns, its glyphs stacked: a Japanese bubble) is as wide as a column, not as tall as its whole height (which sized it at 48 and turned away every
   // English sentence that would not fit the bubble that large). -> { size, vertical }
-  function letterSize(found, lines = 1) {
+  // column: the width of the item's columns, where the text finder's lines say it is set down the page (columnOf). Several columns side by side are not a tall narrow box, and were sized at
+  // the largest there is: most of a manga's bubbles were then too small for their English, which went over them and the art (2026-12-28)
+  function letterSize(found, lines = 1, column) {
     const b = found.bbox, bw = Math.max(1, b.x1 - b.x0), bh = Math.max(1, b.y1 - b.y0), columns = Math.max(1, found.columns || 1);
-    const vertical = bh > 1.5 * bw && (found.lines || 0) >= 4 && columns <= 4 && found.lines >= 2.5 * columns;
+    // (one line of the finder's can hold the whole of a bubble: as many columns as the text has, then)
+    if (column) return { size: Math.min(48, Math.min(column, bw / Math.min(columns, Math.max(1, lines))) * 0.95), vertical: true };
+    const vertical = column === undefined && bh > 1.5 * bw && (found.lines || 0) >= 4 && columns <= 4 && found.lines >= 2.5 * columns;
     return { size: Math.min(48, ((vertical ? bw / columns : bh / Math.max(1, lines)) * 0.95)), vertical };
   }
 
@@ -943,6 +1129,21 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
       cut.forEach((t, i) => out.push(i ? { t } : t));
     }
     return out;
+  }
+  // How big the letters of text set down the page are (px: about its columns' width), 0 for text set across, undefined where the finder gave no lines (letterSize then guesses from the
+  // letters). Down the page: most of the finder's lines, by length, taller than wide. The size is the one half of their length has, the widest first: furigana has lines of its own.
+  // (Also for text whose rows are not known: the finder cut a caption's narrow columns up in every direction, and the reading gave it as one row)
+  function columnOf(it) {
+    const all = (it.lines || []).map((l) => ({ w: l.x1 - l.x0, h: l.y1 - l.y0 }));
+    if (!all.length) return undefined;
+    const long = (l) => Math.max(l.w, l.h), sum = (ls) => ls.reduce((n, l) => n + long(l), 0), down = all.filter((l) => l.h > 1.3 * l.w);
+    const rows = it.text.split("\n").filter((l) => l.trim()).length, mixed = all.length >= 4 && rows <= all.length / 2;
+    const of = down.length && sum(down) > sum(all) / 2 ? down : mixed ? all : null;
+    if (!of) return 0;
+    const half = sum(of) / 2;
+    let n = 0;
+    for (const l of of.map((v) => ({ size: Math.min(v.w, v.h), long: long(v) })).sort((p, q) => q.size - p.size)) if ((n += l.long) >= half) return l.size;
+    return 0;
   }
   // A Japanese or Chinese character fills its square and a Latin letter about two thirds of its: in place of Latin letters they are set a little smaller, to look as big and take no more room
   const sizeFor = (it, text) => (CJK.test(text) && !CJK.test(it.text) && !/[\uac00-\ud7af]/.test(it.text) ? 0.85 : 1);
@@ -1000,28 +1201,34 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
   const Strip = {
     // sources: ImageBitmaps (or anything drawImage takes, with width and height), the site's pictures in order. The strip is the commonest width; a picture of
     // another width is scaled to it here and back when it is made again.
-    async of(sources) {
-      const widths = new Map();
-      for (const s of sources) widths.set(s.width, (widths.get(s.width) || 0) + 1);
+    // add(source): one more picture at its end (a chapter still downloading; its width stays the commonest of the first ones).
+    async of(first) {
+      const widths = new Map(), sources = [], heights = [], tops = [], rows = [];
+      let height = 0;
+      for (const s of first) widths.set(s.width, (widths.get(s.width) || 0) + 1);
       const width = [...widths.entries()].sort((a, b) => b[1] - a[1])[0][0];
-      const heights = sources.map((s) => Math.round((s.height * width) / s.width));
-      const height = heights.reduce((a, b) => a + b, 0);
-      const tops = heights.map((_, i) => heights.slice(0, i).reduce((a, b) => a + b, 0));
+      const add = (s) => {
+        const h = Math.round((s.height * width) / s.width);
+        sources.push(s); heights.push(h); tops.push(height);
+        height += h;
+      };
+      first.forEach(add);
       const crop = (y0, y1) => {
         const cv = new OffscreenCanvas(width, y1 - y0), x = cv.getContext("2d");
         sources.forEach((s, i) => { if (tops[i] + heights[i] > y0 && tops[i] < y1) x.drawImage(s, 0, tops[i] - y0, width, heights[i]); });
         return cv;
       };
       return {
-        width, height, heights, tops,
+        width, heights, tops, sources, add,
+        get height() { return height; },
+        // (one list, longer when pictures were added since: each picture's rows are looked at once)
         flat() {
-          const rows = [];
-          sources.forEach((s, i) => {
+          for (let i = tops.findIndex((t) => t >= rows.length); i >= 0 && i < sources.length; i++) {
             const cv = new OffscreenCanvas(width, heights[i]), x = cv.getContext("2d", { willReadFrequently: true });
-            x.drawImage(s, 0, 0, width, heights[i]);
+            x.drawImage(sources[i], 0, 0, width, heights[i]);
             const part = flatRows(x.getImageData(0, 0, width, heights[i]).data, width, heights[i]);
             for (const v of part) rows.push(v); // (no spread: a chapter has tens of thousands of rows)
-          });
+          }
           return rows;
         },
         crop,
@@ -1065,7 +1272,7 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     return "data:" + type + ";base64," + btoa(s);
   };
 
-  // opts: ask(kind "read" | "draw", body) -> the answer's JSON (the caller sends it, paid as it says); from / into (language names); glossary [{ source, en }];
+  // opts: ask(kind "read" | "draw", body, { y0, y1 }: the strip's rows it is about) -> the answer's JSON (the caller sends it, paid as it says); from / into (language names); glossary [{ source, en }];
   // cast [names]; method, detect (above); reference: the novel's translation of this part (its lines), followed where the comic says the same; drawStyle: "list" for the image model's plainer prompt (drawBody); drawModel, drawQuality (OpenAI's GPT Image: "low" | "medium" | "high"; DRAW_MODEL at DRAW_QUALITY when not given); prompts { find, read, draw } (promptsFrom: the person's own text for a step); onDrawn({ cy0, cy1, y0, y1, items, sent, answer }): each image
   // model answer as it came, uncut, with the picture it was sent (data: URLs; for a test to look at). Pictures are made again only where something was drawn (null: as it was).
   // A part the model will not draw (the image model's moderation refused a part of the test chapter) is tried again in halves, down to an item; what is still refused
@@ -1077,12 +1284,16 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
   //   onProgress({ step, done, of, counts })   step: the first step not finished ("finding" | "reading" | "drawing"), with its counts; counts: { finding, reading,
   //                                            drawing, pictures } each { done, of } (finding in tiles or chunks, reading and drawing in chunks)
   //   onPicture(i, blob)                       picture i made, as soon as it is; again if a later part reached it after all. Not called for a picture left as it was
+  //
+  // sources: the pictures (ImageBitmaps), all of them; or a chapter still downloading, { next() -> a promise of the next picture in order, or null after the last (it fails:
+  // the chapter does), total() -> how many there will be, 0 when that is not known }. The strip is cut, found and read down to where the next picture cannot change it, in
+  // the same places and the same requests, one after another, as when all of them are here (2026-12-28; before, nothing began until the last picture had come).
   async function translate(sources, opts) {
     const { ask } = opts;
     const report = opts.onProgress || (() => {});
     const retries = opts.retries == null ? MAX_RETRIES : Math.max(0, Math.floor(opts.retries));
     // every failure, as it happens (a part tried again in halves is one too), for the caller's log: { step, y0, y1 (the strip's rows), message, status, error, note }
-    const problem = (step, y0, y1, e, note) => { if (opts.onError) try { opts.onError({ step, y0, y1, message: String((e && e.message) || e), status: (e && e.status) || 0, error: e, note: note || "" }); } catch (e2) { /* the log is not the chapter's business */ } };
+    const problem = (step, y0, y1, e, note, more) => { if (opts.onError) try { opts.onError({ step, y0, y1, message: String((e && e.message) || e), status: (e && e.status) || 0, error: e, note: note || "", ...more }); } catch (e2) { /* the log is not the chapter's business */ } };
     // the parts running at once (finding, reading, drawing) wait on one another; one that fails for good (an error the caller marks fatal, Stop, a finder that broke) stops them all
     let halt = null, waiters = [];
     const wake = () => { const w = waiters; waiters = []; for (const f of w) f(); };
@@ -1093,10 +1304,28 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
       if (halt) throw halt;
     };
     const until = async (ready) => { for (stop(); !ready(); stop()) await new Promise((ok) => waiters.push(ok)); };
-    const strip = await Strip.of(sources);
-    const flat = strip.flat();
-    const list = chunks(flat, strip.width);
-    const W = strip.width, H = strip.height;
+    // (the next picture of a chapter still downloading; Stop does not wait for it)
+    const feed = Array.isArray(sources) ? null : sources;
+    const stopped = feed ? until(() => false) : null;
+    if (stopped) stopped.catch(() => {});
+    const nextSource = () => Promise.race([feed.next(), stopped]);
+    let ended = !feed; // (every picture is here)
+    const first = feed ? [] : sources;
+    while (feed && first.length < WIDTH_FROM && !ended) { const s = await nextSource(); if (s) first.push(s); else ended = true; }
+    if (!first.length) throw new Error("There are no pictures in this chapter");
+    const strip = await Strip.of(first);
+    const W = strip.width;
+    let flat = strip.flat();
+    // the chunks known so far (with a chapter still downloading, more come at the end; the ones here stay as they are)
+    const list = [];
+    let nextRow = 0;
+    const cutOn = () => { flat = strip.flat(); const more = chunksFrom(flat, W, nextRow, ended); list.push(...more.list); nextRow = more.next; };
+    cutOn();
+    // (a chunk is read when the one after it is known too: where it begins says which rows are this one's)
+    const chunkReady = (k) => ended || k + 1 < list.length;
+    const pictureCount = () => (ended ? strip.sources.length : Math.max(strip.sources.length, Math.floor(Number(feed.total && feed.total()) || 0)));
+    // (what a count of the whole will be about, from the pictures here)
+    const about = (n) => (ended ? n : Math.max(n, Math.ceil((n * pictureCount()) / strip.sources.length)));
     let cost = 0;
     const counted = (a) => { cost += (a && a.usage && Number(a.usage.cost)) || 0; return a; };
     // "full": where the text is from the text detector, tile by tile (opts.detect), or from a vision model (opts.findModel)
@@ -1105,9 +1334,9 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     // the tiers (the default): a plain item lettered here; text over art and sound effects drawn by the image model, taken back only around those items.
     // "all-flux": every section with text drawn by the image model and taken back whole (the first method, kept to compare with).
     const tiers = opts.method !== "all-flux";
-    const skipped = []; // ({ y0, y1, why }: a part not found, read or drawn)
+    const skipped = []; // ({ y0, y1, why, missing }: a part not found, read or drawn; missing false: another try would not help, its text is lettered here or no model is asked by the rules)
     const used = new Set();
-    const counts = { finding: { done: 0, of: 0 }, reading: { done: 0, of: list.length }, drawing: { done: 0, of: list.length }, pictures: { done: 0, of: sources.length } };
+    const counts = { finding: { done: 0, of: 0 }, reading: { done: 0, of: about(list.length) }, drawing: { done: 0, of: about(list.length) }, pictures: { done: 0, of: pictureCount() } };
     const tell = () => {
       // (nothing more once it has failed or been stopped: the finder's tile under way when the reading failed told its count after the failure, which took the failure's
       // place on the page, and the page said "Finding text 12 of 211…" for good)
@@ -1127,12 +1356,12 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     }
 
     // ----- finding: the lines, numbered as they are settled (top to bottom), and the row above which every line is known (`upTo`) -----
-    const found = { lines: [], upTo: full ? 0 : H, done: !full };
+    const found = { lines: [], upTo: 0, done: !full };
     const area = (b) => Math.max(0, b.x1 - b.x0) * Math.max(0, b.y1 - b.y0);
     const same = (k, l) => { const ix = Math.min(k.x1, l.x1) - Math.max(k.x0, l.x0), iy = Math.min(k.y1, l.y1) - Math.max(k.y0, l.y0); return ix > 0 && iy > 0 && ix * iy > 0.5 * Math.min(area(k), area(l)); };
     let raw = []; // (the detector's lines near the frontier, every tile's, before they are merged)
     const settle = (frontier, fresh) => {
-      frontier = Math.min(H, Math.max(found.upTo, frontier));
+      frontier = Math.min(strip.height, Math.max(found.upTo, frontier));
       const add = fresh.filter((l) => { const m = (l.y0 + l.y1) / 2; return m >= found.upTo && m < frontier && !found.lines.some((k) => k.y1 > l.y0 - W && same(k, l)); });
       for (const i of lineOrder(add)) { const l = add[i]; found.lines.push({ x0: l.x0, y0: l.y0, x1: l.x1, y1: l.y1, n: found.lines.length + 1 }); } // (a bubble's lines numbered one after another)
       found.upTo = frontier;
@@ -1145,15 +1374,17 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
         // the text it sees there, with a rough box). A chunk's boxes are those whose middle is in its core: settled in order as the chunks before are done.
         const byChunk = new Array(list.length);
         let next = 0, settled = 0;
-        counts.finding.of = list.length;
+        counts.finding.of = about(list.length);
         tell();
         const worker = async () => {
-          while (next < list.length) {
+          for (;;) {
             stop();
             const k = next++;
+            await until(() => chunkReady(k));
+            if (k >= list.length) return;
             try {
               const picture = await dataUrl(strip.crop(list[k].y0, list[k].y1), "image/jpeg");
-              byChunk[k] = boxesOf(counted(await ask("find", findBody(picture, { model: opts.findModel, from: opts.from, into: opts.into, prompts: opts.prompts }))), list, k, strip.width);
+              byChunk[k] = boxesOf(counted(await ask("find", findBody(picture, { model: opts.findModel, from: opts.from, into: opts.into, prompts: opts.prompts }), { y0: list[k].y0, y1: list[k].y1 })), list, k, strip.width);
             } catch (e) {
               stop(); // (Stop while a request was out: not a failure of it)
               if (e && e.fatal) throw e;
@@ -1161,34 +1392,41 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
               skipped.push({ y0: list[k].y0, y1: list[k].y1, why: "find: " + String((e && e.message) || e) });
               byChunk[k] = [];
             }
+            counts.finding.of = about(list.length);
             counts.finding.done++;
             while (settled < list.length && byChunk[settled]) { settle(coreOf(list, settled)[1], mergeLines(byChunk[settled])); settled++; }
             tell();
           }
         };
-        await Promise.all(Array.from({ length: Math.min(FIND_AT_ONCE, list.length) }, worker));
+        await Promise.all(Array.from({ length: FIND_AT_ONCE }, worker));
       } else {
         // the detector, tile by tile down the strip: after a tile, a line whose middle is above half way down it lies whole in a tile done (one up to a width tall)
-        const tiles = tilesOf(W, H);
-        counts.finding.of = tiles.length;
+        // (the same tiles as tilesOf's of the whole strip: one that is not the last is looked at once there are rows below it)
+        const tileCount = () => { counts.finding.of = tilesOf(W, about(strip.height)).length; };
+        tileCount();
         tell();
-        for (let t = 0; t < tiles.length; t++) {
+        for (let t = 0, last = false; !last; t++) {
           stop();
-          const y0 = tiles[t], h = Math.min(W, H - y0), s = detectScale(W), side = detectSideOf(W);
+          const at = t * tileStep(W);
+          await until(() => ended || at + W < strip.height);
+          const H = strip.height;
+          last = at + W >= H; // (then every picture is here)
+          const y0 = last ? Math.max(0, H - W) : at, h = Math.min(W, H - y0), s = detectScale(W), side = detectSideOf(W);
           const cv = new OffscreenCanvas(side, side), x = cv.getContext("2d", { willReadFrequently: true });
           x.fillStyle = "#000";
           x.fillRect(0, 0, side, side);
           x.drawImage(strip.crop(y0, y0 + h), 0, 0, W * s, h * s);
-          const map = await opts.detect(x.getImageData(0, 0, side, side).data, side);
+          const map = await opts.detect(x.getImageData(0, 0, side, side).data, side, { y0, y1: y0 + h });
           await giveWay(); // (a detector on this thread answers with no pause between tiles: the reading's answers, the lettering and the messages are let through)
-          raw.push(...linesOfTile(map, side, s, y0, W, h, { first: y0 === 0, last: y0 + h >= H }));
+          raw.push(...linesOfTile(map, side, s, y0, W, h, { first: y0 === 0, last }));
           raw = raw.filter((l) => l.y1 > found.upTo - W); // (lines long settled are not looked at again)
+          tileCount();
           counts.finding.done = t + 1;
-          settle(t + 1 < tiles.length ? y0 + W / 2 : H, mergeLines(raw));
+          settle(last ? H : y0 + W / 2, mergeLines(raw));
           tell();
         }
       }
-      settle(H, []);
+      settle(strip.height, []);
       found.done = true;
       wake();
     };
@@ -1241,7 +1479,7 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
       try {
         const rows = strip.crop(s.cy0, s.cy1);
         const sent = await dataUrl(rows, "image/png");
-        const answer = counted(await ask("draw", drawBody(s, sent, { width: W, from: opts.from, into: opts.into, model: opts.drawModel, style: opts.drawStyle, quality: opts.drawQuality, prompt: opts.prompts && opts.prompts.draw })));
+        const answer = counted(await ask("draw", drawBody(s, sent, { width: W, from: opts.from, into: opts.into, model: opts.drawModel, style: opts.drawStyle, quality: opts.drawQuality, prompt: opts.prompts && opts.prompts.draw }), { y0: s.cy0, y1: s.cy1 }));
         const url = drawnOf(answer);
         if (!url) throw new Error("the drawing came back with no picture" + noPictureWhy(answer));
         const bitmap = await createImageBitmap(await (await fetch(url)).blob());
@@ -1252,34 +1490,66 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
         stop();
         if (e && e.fatal) throw e;
         const again = splitsAgain(s, retries);
-        problem("draw", s.y0, s.y1, e, again ? "tried again in two parts (retry " + ((s.depth || 0) + 1) + " of " + retries + ")" : s.items.length > 1 ? "gave up after " + retries + " retries; left as it was" : "left as it was");
+        problem("draw", s.y0, s.y1, e, again ? "tried again in two parts (retry " + ((s.depth || 0) + 1) + " of " + retries + ")" : s.items.length > 1 ? "gave up after " + retries + " retries; left as it was" : "left as it was",
+          { covered: s.items.every((it) => it.held) }); // (all of it lettered here already: the caller need not ask for it another time)
         // refused as a whole: in halves, with less of the art round each (the test chapter's refused part was a phone screen and a bubble that passed alone)
-        if (again) { const halves = halvesOf(s, W, H); group.left += halves.length; for (const h of halves) drawQueue.push({ s: h, group }); } // (and each half in two again, up to `retries` times)
-        else skipped.push({ y0: s.y0, y1: s.y1, why: "draw: " + String((e && e.message) || e) });
+        if (again) { const halves = halvesOf(s, W, strip.height); group.left += halves.length; for (const h of halves) drawQueue.push({ s: h, group }); } // (and each half in two again, up to `retries` times)
+        else skipped.push({ y0: s.y0, y1: s.y1, why: "draw: " + String((e && e.message) || e), missing: !s.items.every((it) => it.held) });
+      }
+    }
+    // How the pieces look (it.look), each asked of the reading model as its own cutting; one request at a time, and never beside a reading (turn). One that fails leaves them without
+    let turn = Promise.resolve();
+    const inTurn = (f) => { const mine = turn.then(f, f); turn = mine.catch(() => {}); return mine; };
+    async function askLooks(its) {
+      its = its.filter((it) => it.method !== "drawn" && !it.look);
+      for (let i = 0; i < its.length; i += LOOK_AT_ONCE) {
+        const some = its.slice(i, i + LOOK_AT_ONCE), pictures = [];
+        for (const it of some) {
+          const g = Math.max(20, Math.round(0.25 * Math.max(it.x1 - it.x0, it.y1 - it.y0)));
+          const x0 = Math.max(0, it.x0 - g), y0 = Math.max(0, it.y0 - g), w = Math.min(W, it.x1 + g) - x0, h = Math.min(strip.height, it.y1 + g) - y0, k = LOOK_SIDE / Math.max(w, h);
+          const cv = new OffscreenCanvas(Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)));
+          cv.getContext("2d").drawImage(strip.crop(y0, y0 + h), x0, 0, w, h, 0, 0, cv.width, cv.height);
+          pictures.push(await dataUrl(cv, "image/jpeg"));
+        }
+        const at = { y0: Math.min(...some.map((it) => it.y0)), y1: Math.max(...some.map((it) => it.y1)) };
+        try {
+          const looks = await inTurn(async () => { stop(); return readLooks(counted(await ask("read", lookBody(pictures, some.map((it) => it.text), { model: opts.readModel, from: opts.from, into: opts.into }), at)), some.length); });
+          some.forEach((it, k) => { if (looks[k] && !looks[k].art) it.look = looks[k]; });
+        } catch (e) {
+          stop();
+          if (e && e.fatal) throw e;
+          problem("read", at.y0, at.y1, e, "how this lettering looks was not read; lettered as plain text");
+        }
       }
     }
     // one part's items: lettered here, the rest drawn, and what the drawing left lettered over
     async function drawPart(got) {
       const pen = new OffscreenCanvas(8, 8).getContext("2d");
       let toDraw = got;
+      // (Lettered here on its own: text set down the page is lettered by its columns. With a model in the rules nothing of this is used, and it draws what it always did)
+      if (tiers && opts.draw === false) for (const it of got) { it.column = columnOf(it); it.alone = true; }
+      const silent = (it) => opts.draw === false && !/[\p{L}\p{N}]/u.test(it.text + it.en), texts = items.filter((it) => !silent(it)); // (dots only: they read the same, and are often given a wrong place, on another's letters)
       if (tiers) {
         toDraw = [];
         for (const it of got) {
           stop();
           if (it.keep || !it.en || it.en.replace(/\s+/g, " ").trim() === it.text.replace(/\s+/g, " ").trim()) { it.method = "kept"; continue; } // (nothing to change: "tls123", "0", a watermark)
+          if (silent(it)) { it.method = "kept"; continue; }
           // lettered here: speech, thought, narration; with the detector's exact lines, a screen's too (its numbers then stay as they were written, not as the image
           // model redraws them); sound effects always go to the image model
           // (opts.letter: "first" (the default), "after" (a model draws everything, this only what it failed) or "never": Settings › Model rules, the drawing's Lettered here row)
           // ("after": made in this pass all the same, and held back: the model's drawing is what shows, this only where the model failed or refused)
           const here = opts.letter !== "never" && (it.kind === "speech" || it.kind === "thought" || it.kind === "narration" || (it.located && it.kind === "screen"));
-          const piece = here && (await letterHere(strip, it, pen, opts));
+          const piece = here && (await letterHere(strip, it, pen, texts));
           if (piece && opts.letter === "after") { it.held = piece; toDraw.push(it); }
           else if (piece) { drawn.push(piece); it.method = "lettered here"; }
           else toDraw.push(it);
         }
       }
+      // (Lettered here on its own: how each piece left looks, for it to be set in its own colours and turned as it was. With a model in the rules nothing is asked: what it draws is its own)
+      if (tiers && opts.draw === false && opts.letter !== "never" && opts.looks !== false) await askLooks(toDraw);
       // (opts.draw false: no model is in the rules: none is asked; what was left for one is not drawn, and the lettering over a patch below may still do the text)
-      if (opts.draw === false) for (const s of sections(flat, W, toDraw)) skipped.push({ y0: s.y0, y1: s.y1, why: "draw: no model asked (none in the rules, or Lettered here is first)" });
+      if (opts.draw === false) for (const s of sections(flat, W, toDraw)) skipped.push({ y0: s.y0, y1: s.y1, why: "draw: no model asked (none in the rules, or Lettered here is first)", missing: false });
       else await drawSections(sections(flat, W, toDraw));
       stop();
       // the parts still in the original language because drawing did not do them (speech, thoughts, narration and screens; a sound effect is art, and is left): lettered over
@@ -1287,14 +1557,17 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
       // the English of each bubble the drawing left, planned first, then kept off the others (a small bubble moves little, a big one most), then drawn
       const plans = [], patches = [];
       for (const it of toDraw) {
-        if (it.kind === "sfx" || it.method === "drawn") continue;
+        if ((it.kind === "sfx" && !it.look) || it.method === "drawn") continue;
         if (it.held) { drawn.push(it.held); it.method = "lettered here"; it.fallback = true; continue; } // (the lettering made in the first pass, kept for this)
-        const plan = await planOver(strip, it, pen, items).catch(() => null);
-        if (plan) plans.push(plan); else patches.push(it);
+        const over = it.kind === "sfx" ? null : await planOver(strip, it, pen, texts).catch(() => null);
+        const plan = (it.look && (await planLook(strip, it, pen, texts, over).catch(() => null))) || over;
+        if (plan) plans.push(plan); else if (it.kind !== "sfx") patches.push(it); // (a sound effect whose letters cannot be told from the art is left as it was)
       }
       settlePlans(plans, items, strip);
       for (const plan of plans) {
-        const piece = (await renderOver(plan, pen).catch(() => null)) || (await letterPatch(strip, plan.it, pen).catch(() => null));
+        const piece = (await renderOver(plan, pen).catch(() => null)) || (plan.it.kind === "sfx" ? null : await letterPatch(strip, plan.it, pen).catch(() => null));
+        // (with no model's drawing under them, a patch's old letters go before any bubble lettered here is laid: taken out after, they cut holes in the English of a text beside them)
+        if (Array.isArray(piece) && piece.length > 1 && opts.draw === false) piece[0].layer = 0.5;
         if (piece) { for (const pc of [].concat(piece)) drawn.push(pc); plan.it.fallback = true; plan.it.method = "patch"; }
       }
       for (const it of patches) {
@@ -1306,7 +1579,7 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     // ----- the pictures, each made as soon as every part that can reach it is done: the parts are done in reading order down to a row, and a picture is made when
     // that row is a width below it (a bubble read in the next part reaches up into the picture above by less than that); one a later part reached all the same is made again at the end -----
     const parts = []; // (each part read, in reading order: { bottom, done })
-    const given = new Array(sources.length).fill(null); // ({ pieces, blob }: what was made of picture i, and how many pieces reached it then)
+    const given = []; // ({ pieces, blob }: what was made of picture i, and how many pieces reached it then)
     const piecesOn = (i) => drawn.filter((d) => strip.touches(i, [d])).length;
     const give = async (i) => {
       const pieces = piecesOn(i), blob = pieces ? await strip.picture(i, drawn) : null;
@@ -1320,9 +1593,9 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
       giving = giving.then(async () => {
         let upTo = 0;
         for (const p of parts) { if (!p.done) break; upTo = p.bottom; }
-        for (let i = 0; i < sources.length; i++) {
+        for (let i = 0; i < strip.sources.length; i++) {
           if (given[i]) continue;
-          if (strip.tops[i] + strip.heights[i] + W > upTo && upTo < H) break;
+          if (strip.tops[i] + strip.heights[i] + W > upTo && (upTo < strip.height || !ended)) break;
           await give(i);
         }
         tell();
@@ -1337,10 +1610,18 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     // chunks, about 6 of a webtoon's pictures, were left with no text.)
     const terms = [], cast = new Set(opts.cast || []);
     const glossary = (opts.glossary || []).slice();
-    const queue = [];
-    for (let i = 0; i < list.length; ) { const n = i === 0 ? READ_FIRST : READ_BATCH; queue.push({ ids: list.slice(i, i + n).map((_, j) => i + j), depth: 0 }); i += n; }
+    const queue = []; // (the parts to be asked again, before the next ones)
+    let nextRead = 0;
+    const nextPart = async () => {
+      if (queue.length) return queue.shift();
+      const n = nextRead === 0 ? READ_FIRST : READ_BATCH;
+      await until(() => chunkReady(nextRead + n - 1));
+      const ids = list.slice(nextRead, nextRead + n).map((_, j) => nextRead + j);
+      nextRead += ids.length;
+      return ids.length ? { ids, depth: 0 } : null;
+    };
     let readFails = 0;
-    const readBudget = READ_FAILS + 2 * queue.length;
+    const readBudget = () => { const n = about(list.length); return READ_FAILS + 2 * (n ? 1 + Math.ceil(Math.max(0, n - READ_FIRST) / READ_BATCH) : 0); };
     const partDone = (ids, got) => {
       const part = { bottom: coreOf(list, ids[ids.length - 1])[1], done: false };
       parts.push(part);
@@ -1349,9 +1630,11 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     // the chunk (of ids) an item of an answer is in: its first line's, or where it was drawn
     const chunkOf = (it, ids) => (it.lines ? found.lines[it.lines[0].n - 1].k : ids.find((k) => { const [top, bottom] = coreOf(list, k), mid = (it.y0 + it.y1) / 2; return mid >= top && mid < bottom; }));
     const reading = async () => {
-      while (queue.length) {
+      for (;;) {
         stop();
-        const part = queue.shift(), ids = part.ids;
+        const part = await nextPart();
+        if (!part) return;
+        const ids = part.ids;
         // (the lines of its chunks all found, down to the last one's end: a bubble across its core's end goes whole to one chunk or the other)
         await until(() => found.done || found.upTo >= (full ? list[ids[ids.length - 1]].y1 : coreOf(list, ids[ids.length - 1])[1]));
         if (full) for (const k of ids) claimLines(list, k, found.lines);
@@ -1359,16 +1642,16 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
         for (const k of ids) pictures.push(await dataUrl(full ? marked(k) : strip.crop(list[k].y0, list[k].y1), "image/jpeg"));
         const say = { from: opts.from, into: opts.into, glossary, cast: [...cast], model: opts.readModel, reference: opts.reference, prompts: opts.prompts };
         const shown = full ? ids.map((k) => linesIn(list, k, found.lines, W)) : [];
+        const at = { y0: list[ids[0]].y0, y1: list[ids[ids.length - 1]].y1 };
         let got;
         try {
-          got = full
-            ? readMarked(counted(await ask("read", markedReadBody(pictures, shown, say))), list, ids, W, found.lines, used)
-            : readItems(counted(await ask("read", readBody(pictures, say))), list, ids, W);
+          const answer = await inTurn(() => { stop(); return ask("read", full ? markedReadBody(pictures, shown, say) : readBody(pictures, say), at); });
+          got = full ? readMarked(counted(answer), list, ids, W, found.lines, used) : readItems(counted(answer), list, ids, W);
         } catch (e) {
           stop();
           if (e && e.fatal) throw e;
           const y0 = coreOf(list, ids[0])[0], y1 = coreOf(list, ids[ids.length - 1])[1];
-          const more = ++readFails < readBudget;
+          const more = ++readFails < readBudget();
           const split = more && ids.length > 1 && part.depth < retries, again = more && !split && !part.again;
           problem("read", y0, y1, e, split ? "tried again in two parts (retry " + (part.depth + 1) + " of " + retries + ")" : again ? "tried again in a moment" : "these pictures were not read");
           if (split) { const h = Math.ceil(ids.length / 2); queue.unshift({ ids: ids.slice(0, h), depth: part.depth + 1 }, { ids: ids.slice(h), depth: part.depth + 1 }); }
@@ -1381,7 +1664,7 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
         if (from >= 0) {
           const rest = ids.slice(from), y0 = coreOf(list, rest[0])[0], y1 = coreOf(list, rest[rest.length - 1])[1];
           const of = shown.slice(from).flat(), why = "the reading left out " + of.filter((l) => !got.said.has(l.n)).length + " of " + of.length + " lines";
-          const more = ++readFails < readBudget && (ids.length > 1 ? part.depth < retries : !part.again);
+          const more = ++readFails < readBudget() && (ids.length > 1 ? part.depth < retries : !part.again);
           problem("read", y0, y1, new Error(why), more ? "asked again" : "left as they were");
           if (more) {
             const depth = part.depth + 1, h = Math.ceil(rest.length / 2);
@@ -1399,6 +1682,20 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
       }
     };
 
+    // the pictures still to come, each put at the strip's end as it does
+    const feeding = async () => {
+      while (!ended) {
+        const s = await nextSource();
+        stop();
+        if (s) strip.add(s); else ended = true;
+        cutOn();
+        counts.reading.of = counts.drawing.of = about(list.length);
+        counts.pictures.of = pictureCount();
+        tell();
+        wake();
+      }
+    };
+    feeding().catch(fail);
     const finding = finder().catch((e) => { fail(e); throw e; });
     finding.catch(() => {}); // (its failure is the chapter's: thrown below)
     try {
@@ -1413,7 +1710,7 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     }
     for (const it of items) if (!it.method) it.method = it.keep || !it.en ? "kept" : "not drawn"; // (how each piece of text was done: methodsOf says it for the log)
     // (a picture made before a later part reached it, made again: the caller is given it again)
-    for (let i = 0; i < sources.length; i++) if (!given[i] || given[i].pieces !== piecesOn(i)) await give(i);
+    for (let i = 0; i < strip.sources.length; i++) if (!given[i] || given[i].pieces !== piecesOn(i)) await give(i);
     tell();
     const pictures = given.map((g) => g.blob);
     // What the image model made, as it made it (opts.keepRaw): each part it drew, all the rows it was sent, over the original, with no mask and none of the lettering done here. To look at
@@ -1422,7 +1719,7 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     if (opts.keepRaw) {
       const rawDrawn = drawn.filter((d) => d.layer === 0 && d.mask && d.bitmap).map((d) => ({ cy0: d.cy0, cy1: d.cy1, y0: d.cy0, y1: d.cy1, bitmap: d.bitmap, layer: 0 }));
       rawPictures = [];
-      for (let i = 0; i < sources.length; i++) rawPictures.push(strip.touches(i, rawDrawn) ? await strip.picture(i, rawDrawn) : null);
+      for (let i = 0; i < strip.sources.length; i++) rawPictures.push(strip.touches(i, rawDrawn) ? await strip.picture(i, rawDrawn) : null);
     }
     return { pictures, rawPictures, items, terms, cost, skipped, lettered: drawn.filter((d) => d.layer === 1).length };
   }
@@ -1571,6 +1868,24 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     }
   }
 
+  // The filled pixels evened out: each the mean of the square round it (filled in rings, streaks run in from the edge)
+  function softenMasked(data, w, h, mask, radius) {
+    for (let pass = 0; pass < 2; pass++) for (const down of [false, true]) {
+      const src = Uint8ClampedArray.from(data), outer = down ? w : h, inner = down ? h : w;
+      for (let o = 0; o < outer; o++) {
+        const at = (i) => (down ? i * w + o : o * w + i) * 4, sum = [0, 0, 0];
+        let n = 0;
+        for (let i = 0; i < Math.min(radius, inner); i++) { const p = at(i); sum[0] += src[p]; sum[1] += src[p + 1]; sum[2] += src[p + 2]; n++; }
+        for (let i = 0; i < inner; i++) {
+          if (i + radius < inner) { const p = at(i + radius); sum[0] += src[p]; sum[1] += src[p + 1]; sum[2] += src[p + 2]; n++; }
+          if (i - radius - 1 >= 0) { const p = at(i - radius - 1); sum[0] -= src[p]; sum[1] -= src[p + 1]; sum[2] -= src[p + 2]; n--; }
+          const p = at(i);
+          if (mask[p / 4]) for (let c = 0; c < 3; c++) data[p + c] = sum[c] / n;
+        }
+      }
+    }
+  }
+
   // Move boxes apart that sit on one another, and cut back what cannot be moved. boxes: [{ cx, cy, w, h, m (mobility: 0 stays where it is, 1 moves most), reach: { x0, y0, x1, y1 } (the
   // box stays inside it) }]. Each pair that overlaps (with `gap` between) is pushed apart along the side it overlaps least, each by its share of the two mobilities (a small bubble gives
   // little, a big one most); what is still on another when a box is held by its reach is cut back, the more mobile one giving up the edge that faces the other. Changes the boxes in place.
@@ -1625,10 +1940,10 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     const rows = strip.crop(r.y0, r.y1), cv = new OffscreenCanvas(w, h), x = cv.getContext("2d", { willReadFrequently: true });
     x.drawImage(rows, -r.x0, 0);
     const before = x.getImageData(0, 0, w, h);
-    const found = letters(before.data, w, h, { x0: it.x0 - r.x0, y0: it.y0 - r.y0, x1: it.x1 - r.x0, y1: it.y1 - r.y0 }, textNear(it, items, r));
+    const found = letters(before.data, w, h, { x0: it.x0 - r.x0, y0: it.y0 - r.y0, x1: it.x1 - r.x0, y1: it.y1 - r.y0 }, { ...textNear(it, items, r), nested: !!it.alone });
     if (!found.mask || !found.bbox) return null;
     const { weight, family, caps } = faceOf(it.kind);
-    const lines = Math.max(1, it.text.split("\n").length), sized = letterSize(found, lines);
+    const lines = Math.max(1, it.text.split("\n").length), sized = letterSize(found, lines, it.column);
     const measure = (t, size) => { pen.font = weight + " " + size + "px " + family; return pen.measureText(t).width; };
     // The English fills the area the old text did (its box, a little over): the largest size whose balanced lines fit it. A box too narrow for a readable size (a column of vertical text)
     // is grown, the least that gives the size the old letters had (nothing is covered, so it may stick out); the strip's width at most.
@@ -1642,7 +1957,7 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     let best = null;
     for (const tr of tries) {
       const rw = Math.round(Math.min(strip.width, Math.max(60, bw * tr.wm))), rh = Math.round(Math.max(40, bh * tr.hm));
-      const f = fitPieces(text, (words) => fitBoxText(words, rw, rh, measure, 10, 44));
+      const f = fitPieces(text, (words) => fitBoxText(words, rw, rh, measure, 10, it.column ? Math.max(16, Math.min(44, sized.size * 1.1)) : 44));
       if (f && (!best || f.size > best.f.size)) best = { f, rw, rh };
       if (f && f.size >= want) { best = { f, rw, rh }; break; } // (the smallest growth that gives the size wanted)
     }
@@ -1654,10 +1969,145 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     return { it, r, w, h, before, found, face: { weight, family, caps }, text, fit: best.f, rect: { cx, cy, w: best.rw, h: best.rh }, reach, refit: false, canvas: cv };
   }
 
+  // planOver for a piece whose look is known (it.look): its letters found by their own colours, the English turned as they are and in those colours. A plan as planOver's, with
+  // look: { fill, edge (null: none needed), tilt, lean }; rect is the English's area before it is turned
+  // over: planOver's plan of printed text; what stands level is set where and as large as that has it, in its colours
+  async function planLook(strip, it, pen, items = [], over = null) {
+    const big = it.kind === "sfx", look = it.look, grow = big ? 0.8 : 0.4;
+    const gx = Math.max(24, Math.round((it.x1 - it.x0) * grow)), gy = Math.max(24, Math.round((it.y1 - it.y0) * grow));
+    const r = { x0: Math.max(0, it.x0 - gx), y0: Math.max(0, it.y0 - gy), x1: Math.min(strip.width, it.x1 + gx), y1: Math.min(strip.height, it.y1 + gy) };
+    const w = r.x1 - r.x0, h = r.y1 - r.y0;
+    if (w < 16 || h < 12) return null;
+    const cv = new OffscreenCanvas(w, h), x = cv.getContext("2d", { willReadFrequently: true });
+    x.drawImage(strip.crop(r.y0, r.y1), -r.x0, 0);
+    const before = x.getImageData(0, 0, w, h);
+    const { own } = textNear(it, items, r), box = { x0: it.x0 - r.x0, y0: it.y0 - r.y0, x1: it.x1 - r.x0, y1: it.y1 - r.y0 };
+    // (a sound effect: both ways, and the one that leaves less of its letters)
+    const tries = (big ? [false, true] : [false]).map((follow) => lettersOfLook(before.data, w, h, own.length ? own : [box], look, big, follow)).filter(Boolean);
+    const found = tries.sort((p, q) => (whole(q) ? 1 : 0) - (whole(p) ? 1 : 0) || p.rest - q.rest)[0] || null;
+    if (big && (!found || !whole(found))) return planBeside(strip, it, pen, items);
+    if (!found) return null;
+    const lines = Math.max(1, it.text.split("\n").length), wide = !it.column && it.x1 - it.x0 > 1.5 * (it.y1 - it.y0) / lines;
+    // columns: set where planOver has them; the letters told from the art by their own colours, where that finds them whole (white on a night sky, dark with a white edge on a town)
+    if (!big && !wide) return over && look.fill ? { ...over, ...(it.column && look.hand !== "brush" && whole(found) ? { r, w, h, before, found, canvas: cv } : {}), look: { fill: look.fill, edge: look.edge || (look.fill[0].reduce((n, v) => n + v, 0) < 384 ? [255, 255, 255] : [0, 0, 0]), tilt: 0, lean: 0 } } : null;
+    const measured = big && look.hand === "brush" ? null : wide ? tiltOf(found.core, w, h) : null;
+    // (the model's own word is taken for a brush's few big letters only, and half of it: it gives the slant of their strokes, 30 to 40 where their line climbs 15)
+    const tilt = measured !== null ? measured : look.hand === "brush" ? Math.max(-20, Math.min(20, look.tilt / 2)) : 0;
+    // the letters' box turned level, round its own middle
+    const t = (tilt * Math.PI) / 180, s = Math.sin(t), c = Math.cos(t);
+    let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
+    for (let p = 0; p < w * h; p++) if (found.core[p]) { const px = p % w, py = (p - px) / w, u = px * c - py * s, v = px * s + py * c; if (u < u0) u0 = u; if (u > u1) u1 = u; if (v < v0) v0 = v; if (v > v1) v1 = v; }
+    const bw = u1 - u0 + 1, bh = v1 - v0 + 1, mu = (u0 + u1) / 2, mv = (v0 + v1) / 2;
+    const cx = r.x0 + mu * c + mv * s, cy = r.y0 - mu * s + mv * c;
+    // the letters it is set in: a sound effect's as speech's, in capitals
+    const base = faceOf(big ? "speech" : it.kind), face = big && !base.caps ? { ...base, weight: 700, caps: true } : base;
+    const measure = (t, size) => { pen.font = face.weight + " " + size + "px " + face.family; return pen.measureText(t).width; };
+    const text = face.caps ? it.en.toUpperCase() : it.en;
+    let fit = null, rw = 0, rh = 0, one = false;
+    if (big) {
+      // as large as fills the old letters' place, turned: the rows (a word each, or the words of a sentence on fewer) that come out largest
+      const rows = soundRows(text), sin = Math.abs(s), fb = found.bbox, fw = fb.x1 - fb.x0, fh = fb.y1 - fb.y0;
+      const roomW = Math.min(strip.width * 0.95, Math.max(fw * 1.2, Math.min(fh * 0.9, fw * 1.7))), roomH = Math.max(fh * 1.08, 24);
+      for (let n = 1; n <= Math.min(rows.length, 6); n++) {
+        const per = Math.ceil(rows.length / n), set = [];
+        for (let i = 0; i < rows.length; i += per) set.push(rows.slice(i, i + per).join(" "));
+        const wide = Math.max(...set.map((l) => measure(l, 100))) / 100 + 0.2, tall = set.length * 1.02;
+        const size = Math.floor(Math.min(roomW / (wide * c + tall * sin), roomH / (wide * sin + tall * c), 220));
+        if (size >= 14 && (!fit || size > fit.size)) { fit = { size, lead: 1.02, lines: set }; rw = wide * size; rh = tall * size; }
+      }
+    } else {
+      const was = Math.min(64, (bh / lines) * 0.95), want = Math.max(13, was * 0.62 * sizeFor(it, text));
+      // a window's rows one for one, where the English has as many and they fit as wide as the old ones were, at half their size or more: it stays inside its frame
+      const rows = it.kind === "screen" && lines > 1 ? text.split("\n").map((l) => l.trim()).filter(Boolean) : [];
+      if (rows.length === lines) {
+        const size = Math.floor(Math.min(was, (bw * 1.04) / (Math.max(...rows.map((l) => measure(l, 100))) / 100)));
+        if (size >= Math.max(13, was * 0.5)) { fit = { size, lead: Math.max(1.16, Math.min(1.5, bh / lines / size)), lines: rows }; rw = bw * 1.04; rh = Math.max(bh, lines * size * 1.16); one = true; }
+      }
+      if (!one) for (const [wm, hm] of [[1.04, 1.08], [1.2, 1.08], [1.35, 1.08], [1.2, 1.35], [1.4, 1.6], [1.6, 1.9]]) { // (wider before taller: a window's text stays in its window)
+        const aw = Math.min(strip.width * 0.97, bw * wm), ah = bh * hm, f = fitPieces(text, (words) => fitBoxText(words, aw, ah, measure, 10, Math.max(12, was)));
+        if (f && (!fit || f.size > fit.size)) { fit = f; rw = aw; rh = ah; }
+        if (f && f.size >= want) break;
+      }
+    }
+    if (!fit) return null;
+    // no outline of its own: one is put round it only where it could not be read on what is behind it
+    const lum = (v) => 0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2];
+    let edge = look.edge;
+    if (!edge) {
+      let sum = 0, n = 0;
+      for (let y = found.bbox.y0; y < found.bbox.y1; y += 2) for (let px = found.bbox.x0; px < found.bbox.x1; px += 2) { const p = y * w + px; if (!found.mask[p]) { sum += lum([before.data[p * 4], before.data[p * 4 + 1], before.data[p * 4 + 2]]); n++; } }
+      const ink = (lum(look.fill[0]) + lum(look.fill[1])) / 2;
+      if (n && Math.abs(sum / n - ink) < 90) edge = ink < 128 ? [255, 255, 255] : [0, 0, 0];
+    }
+    if (over && !tilt) return { ...over, ...(one ? { fit, rect: { cx, cy, w: rw, h: rh } } : {}), look: { fill: look.fill, edge, tilt: 0, lean: 0 } };
+    if (over && !one && fit.size < over.fit.size * 0.75) return null; // (far smaller than it would be level: not its letters' own slant)
+    const reach = { x0: cx - rw / 2 - bw * 0.2, x1: cx + rw / 2 + bw * 0.2, y0: cy - rh / 2 - bh * 0.2, y1: cy + rh / 2 + bh * 0.2 };
+    return { it, r, w, h, before, found, face, text, fit, rect: { cx, cy, w: rw, h: rh }, was: { w: rw, h: rh }, reach, refit: false, canvas: cv, look: { fill: look.fill, edge, tilt, lean: big && look.hand === "brush" ? 0.16 : 0 } };
+  }
+  // A sound effect whose letters could not be found whole: its art left as it is, and the English small beside it, in its colours. The place, of those round it, that covers no other
+  // text and lies on the quietest art
+  // (found whole: little of its colours is left round it, and the outline it was said to have is there: where it is not, the colours were read wrong, or the letters glow. Both set on 79
+  // sound effects looked at: a manhwa's, a manhua's and a manga's)
+  const REST = 0.06, LINED = 0.77, whole = (found) => found.rest <= REST && found.lined >= LINED;
+  async function planBeside(strip, it, pen, items) {
+    const base = faceOf("speech"), face = base.caps ? base : { ...base, weight: 700, caps: true }, look = it.look, text = soundRows(it.en.toUpperCase()).join(" ");
+    const bw = it.x1 - it.x0, bh = it.y1 - it.y0, size = Math.round(Math.max(strip.width * 0.034, Math.min(strip.width * 0.065, Math.min(bw, bh) * 0.32)));
+    pen.font = face.weight + " " + size + "px " + face.family;
+    const rw = pen.measureText(text).width + size * 0.4, rh = size * 1.02, page = pageRows(strip, it) || [0, strip.height], gap = size * 0.35;
+    if (rw > strip.width * 0.9) return null;
+    const mx = (it.x0 + it.x1) / 2, my = (it.y0 + it.y1) / 2;
+    const y0 = Math.max(0, Math.floor(it.y0 - rh * 2)), y1 = Math.min(strip.height, Math.ceil(it.y1 + rh * 2)), cv = strip.crop(y0, y1), d = cv.getContext("2d").getImageData(0, 0, strip.width, y1 - y0).data;
+    let best = null;
+    for (const [cx, cy, far] of [[mx, it.y1 + gap + rh / 2, 0], [it.x1 + gap + rw / 2, my, 0], [it.x0 - gap - rw / 2, my, 0], [mx, it.y0 - gap - rh / 2, 0], [it.x1 - rw / 2, it.y1 + gap + rh / 2, 1], [it.x0 + rw / 2, it.y1 + gap + rh / 2, 1]]) {
+      const b = { x0: cx - rw / 2, x1: cx + rw / 2, y0: cy - rh / 2, y1: cy + rh / 2 };
+      if (b.x0 < 4 || b.x1 > strip.width - 4 || b.y0 < Math.max(page[0], y0) || b.y1 > Math.min(page[1], y1)) continue;
+      if (items.some((o) => o !== it && Math.min(o.x1, b.x1) > Math.max(o.x0, b.x0) && Math.min(o.y1, b.y1) > Math.max(o.y0, b.y0))) continue;
+      let n = 0, sum = 0;
+      for (let y = Math.floor(b.y0 - y0) + 2; y < b.y1 - y0 - 2; y += 2) for (let x = Math.floor(b.x0); x < b.x1 - 2; x += 2) { const p = (y * strip.width + x) * 4; sum += Math.abs(d[p] - d[p + 8]) + Math.abs(d[p + 1] - d[p + 9]) + Math.abs(d[p + 2] - d[p + 10]); n++; }
+      const cost = sum / Math.max(1, n) + far * 6;
+      if (!best || cost < best.cost) best = { cost, cx, cy };
+    }
+    if (!best) return null;
+    const lum = (v) => 0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2], ink = (lum(look.fill[0]) + lum(look.fill[1])) / 2;
+    const edge = look.edge && Math.abs(lum(look.edge) - ink) > 70 ? look.edge : ink < 128 ? [255, 255, 255] : [0, 0, 0];
+    return { it, beside: true, face, text, fit: { size, lead: 1.02, lines: [text] }, rect: { cx: best.cx, cy: best.cy, w: rw, h: rh }, was: { w: rw, h: rh }, reach: { x0: best.cx - rw, x1: best.cx + rw, y0: best.cy - rh, y1: best.cy + rh }, refit: false, look: { fill: look.fill, edge, tilt: 0, lean: 0.12 } };
+  }
+  // The English of a plan with a look, on its own transparent piece: turned round its middle, its colours from the top of its rows to their foot, its outline under it
+  function setLook(plan, fit) {
+    const { rect, look, face } = plan, mgn = Math.ceil(Math.max(3, fit.size * 0.22)) + Math.ceil(fit.size * look.lean);
+    const t = (look.tilt * Math.PI) / 180, s = Math.abs(Math.sin(t)), c = Math.abs(Math.cos(t)), fw = rect.w + 2 * mgn, fh = rect.h + 2 * mgn;
+    const tw = Math.ceil(fw * c + fh * s), th = Math.ceil(fw * s + fh * c), within = (at, size, all) => Math.round(size < all ? Math.max(0, Math.min(all - size, at - size / 2)) : at - size / 2); // (turned, it is wider than its area: kept on the strip)
+    const x0 = within(rect.cx, tw, plan.stripW), y0 = within(rect.cy, th, plan.stripH);
+    const at = { x0: Math.max(0, x0), y0: Math.max(0, y0), x1: Math.min(plan.stripW, x0 + tw), y1: Math.min(plan.stripH, y0 + th) };
+    const cv = new OffscreenCanvas(at.x1 - at.x0, at.y1 - at.y0), x = cv.getContext("2d");
+    x.translate(x0 + tw / 2 - at.x0, y0 + th / 2 - at.y0);
+    x.rotate(-t);
+    if (look.lean) x.transform(1, 0, -look.lean, 1, 0, 0);
+    x.font = face.weight + " " + fit.size + "px " + face.family;
+    x.textAlign = "center";
+    x.lineJoin = "round";
+    x.miterLimit = 2;
+    const lh = fit.size * fit.lead, top = (-fit.lines.length * lh) / 2, css = (v) => "rgb(" + v.join(",") + ")";
+    const shade = x.createLinearGradient(0, top, 0, -top);
+    shade.addColorStop(0, css(look.fill[0])); shade.addColorStop(1, css(look.fill[1]));
+    const rows = fit.lines.map((text, k) => [text, top + (k + 0.5) * lh + fit.size * 0.34]);
+    if (look.edge) { x.lineWidth = Math.max(2.5, fit.size * (plan.it.kind === "sfx" ? 0.16 : 0.2)); x.strokeStyle = css(look.edge); for (const [text, y] of rows) x.strokeText(text, 0, y); }
+    x.fillStyle = shade;
+    for (const [text, y] of rows) x.fillText(text, 0, y);
+    return { cv, at };
+  }
+  function lookPiece(plan, fit) {
+    const { cv: words, at } = setLook(plan, fit), all = new OffscreenCanvas(words.width, words.height), ax = all.getContext("2d");
+    ax.fillRect(0, 0, all.width, all.height);
+    return { cy0: at.y0, cy1: at.y1, x0: at.x0, w: at.x1 - at.x0, bitmap: words, mask: all, layer: 3, item: plan.it, over: true };
+  }
+
   async function renderOver(plan, pen) {
     const { it, r, w, h, before, found, face, rect } = plan, { weight, family } = face;
+    if (plan.beside) return [lookPiece(plan, plan.fit)];
     let fit = plan.fit;
-    if (plan.refit) { // (its area was moved or cut back to keep off another: the English is fitted again to what is left)
+    if (plan.refit && it.kind === "sfx") fit = { ...fit, size: Math.floor(fit.size * Math.min(1, rect.w / plan.was.w, rect.h / plan.was.h)) }; // (its rows as they are, smaller)
+    else if (plan.refit) { // (its area was moved or cut back to keep off another: the English is fitted again to what is left)
       const measure = (t, size) => { pen.font = weight + " " + size + "px " + family; return pen.measureText(t).width; };
       fit = fitPieces(plan.text, (words) => fitBoxText(words, Math.round(rect.w), Math.round(rect.h), measure, 10, 44));
       if (!fit) return null;
@@ -1668,19 +2118,48 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     t.x1 = Math.min(plan.stripW, t.x0 + tw); t.y1 = Math.min(plan.stripH, t.y0 + th);
     const block = fit.lines.length * fit.size * fit.lead, top = (t.y1 - t.y0 - block) / 2;
     const lines = fit.lines.map((text, k) => ({ text, x: (t.x1 - t.x0) / 2, y: top + (k + 0.5) * fit.size * fit.lead + fit.size * 0.34 })); // (centred in the area, each line's middle on its row)
-    // 1. the old letters out: filled from what is round them, through their mask (grown by 1 for their soft edges)
-    const grown = new Uint8Array(w * h);
+    // 1. the old letters out: filled from what is round them, through their mask (grown by 1 for their soft edges; printed text in its own colours by more, for the soft shadow it often has)
+    const grown = new Uint8Array(w * h), by = plan.look && it.kind !== "sfx" ? Math.max(1, Math.min(6, Math.round(fit.size * 0.22))) : 1;
+    // (past the first pixel only on light, flat paper, where the letters' soft shadow shows. Anywhere else the clean pixels round the letters are what the fill is made from: taken too,
+    // a window's title was filled from its dark frame)
+    let paper = null;
+    if (by > 1) {
+      const b = found.bbox, bins = new Map();
+      let all = 0, flat = 0;
+      const each = (f) => { for (let y = b.y0; y < b.y1; y++) for (let x = b.x0; x < b.x1; x++) if (!found.mask[y * w + x]) f((y * w + x) * 4); };
+      each((i) => { const k = ((before.data[i] >> 4) << 8) | ((before.data[i + 1] >> 4) << 4) | (before.data[i + 2] >> 4); bins.set(k, (bins.get(k) || 0) + 1); all++; });
+      const top = [...bins].sort((p, q) => q[1] - p[1])[0];
+      if (top) paper = [(top[0] >> 8) * 16 + 8, ((top[0] >> 4) & 15) * 16 + 8, (top[0] & 15) * 16 + 8];
+      if (paper) each((i) => { if (near(before.data, i, paper, 12)) flat++; });
+      if (flat < all * 0.4 || 0.299 * paper[0] + 0.587 * paper[1] + 0.114 * paper[2] < 200) paper = null;
+    }
     for (let p = 0; p < w * h; p++) if (found.mask[p]) {
       const px = p % w, py = (p - px) / w;
-      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const nx = px + dx, ny = py + dy; if (nx >= 0 && ny >= 0 && nx < w && ny < h) grown[ny * w + nx] = 1; }
+      for (let dy = -by; dy <= by; dy++) for (let dx = -by; dx <= by; dx++) {
+        const nx = px + dx, ny = py + dy, q = ny * w + nx;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h || grown[q]) continue;
+        if (Math.max(Math.abs(dx), Math.abs(dy)) <= 1 || (paper && near(before.data, q * 4, paper, 70))) grown[q] = 1;
+      }
     }
     const filled = new Uint8ClampedArray(before.data);
-    fillMasked(filled, w, h, grown);
+    if (paper) {
+      // (from the paper only: a bubble's outline close to the letters is not what is behind them)
+      const all = Uint8Array.from(grown, (v, p) => (v || !near(before.data, p * 4, paper, 70) ? 1 : 0)), clean = new Uint8ClampedArray(before.data);
+      fillMasked(clean, w, h, all);
+      softenMasked(clean, w, h, all, 3);
+      for (let p = 0; p < w * h; p++) if (grown[p]) for (let c = 0; c < 3; c++) filled[p * 4 + c] = clean[p * 4 + c];
+    } else {
+      fillMasked(filled, w, h, grown);
+      if (plan.look) softenMasked(filled, w, h, grown, Math.max(2, Math.min(5, Math.round(fit.size * 0.1))));
+    }
     const cv = new OffscreenCanvas(w, h);
     cv.getContext("2d").putImageData(new ImageData(filled, w, h), 0, 0);
     const emask = new OffscreenCanvas(w, h), ex = emask.getContext("2d"), ed = ex.createImageData(w, h);
     for (let p = 0; p < w * h; p++) if (grown[p]) ed.data[p * 4 + 3] = 255;
     ex.putImageData(ed, 0, 0);
+    if (plan.look) {
+      return [{ cy0: r.y0, cy1: r.y1, x0: r.x0, w, bitmap: cv, mask: emask, layer: 2, item: it }, lookPiece(plan, fit)];
+    }
     // 2. the English, no background: the letters' colour with an outline of the other kind (light round dark letters, dark round light) so it reads over art
     const tc = new OffscreenCanvas(t.x1 - t.x0, t.y1 - t.y0), tx = tc.getContext("2d");
     const ink = found.ink || [17, 17, 17], dark = 0.299 * ink[0] + 0.587 * ink[1] + 0.114 * ink[2] < 128;
@@ -1776,39 +2255,91 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     return { cy0: r.y0, cy1: r.y1, x0: r.x0, w, bitmap: cv, mask, layer: 2, item: it };
   }
 
-  async function letterHere(strip, it, pen, opts) {
-    const gx = Math.max(24, Math.round((it.x1 - it.x0) * 0.4)), gy = Math.max(24, Math.round((it.y1 - it.y0) * 0.4));
-    const r = { x0: Math.max(0, it.x0 - gx), y0: Math.max(0, it.y0 - gy), x1: Math.min(strip.width, it.x1 + gx), y1: Math.min(strip.height, it.y1 + gy) };
-    const w = r.x1 - r.x0, h = r.y1 - r.y0;
-    const rows = strip.crop(r.y0, r.y1), cv = new OffscreenCanvas(w, h), x = cv.getContext("2d", { willReadFrequently: true });
-    x.drawImage(rows, -r.x0, 0);
-    const before = x.getImageData(0, 0, w, h);
-    const found = letters(before.data, w, h, { x0: it.x0 - r.x0, y0: it.y0 - r.y0, x1: it.x1 - r.x0, y1: it.y1 - r.y0 });
-    if (!found.plain || found.lines < it.text.split("\n").filter((l) => l.trim()).length) return null; // (fewer lines than the text has: some are on other paper)
+  // An area's middle: { x, y }
+  function middleOf(area, w, h) {
+    let n = 0, sx = 0, sy = 0;
+    for (let p = 0; p < w * h; p++) if (area[p]) { n++; sx += p % w; sy += Math.floor(p / w); }
+    return { x: sx / Math.max(1, n), y: sy / Math.max(1, n) };
+  }
+  // Two texts on one white (joined bubbles, a page with no outlines): the area up to half way to each of the others (their lines' boxes) is this one's (b: its letters' box; near: how far
+  // above and under another's box still counts as beside it)
+  function halfWay(area, w, h, b, others, near) {
+    for (const o of others) {
+      const right = o.x0 >= b.x1 - 2, left = o.x1 <= b.x0 + 2, under = o.y0 >= b.y1 - 2, above = o.y1 <= b.y0 + 2;
+      const x0 = right ? (b.x1 + o.x0) / 2 : under || above ? o.x0 - near : Infinity, x1 = left ? (b.x0 + o.x1) / 2 : right ? w : o.x1 + near;
+      const y0 = right || left ? o.y0 - near : under ? (b.y1 + o.y0) / 2 : 0, y1 = right || left ? o.y1 + near : above ? (b.y0 + o.y1) / 2 : h;
+      const from = left ? 0 : Math.max(0, Math.ceil(x0));
+      for (let y = Math.max(0, Math.ceil(y0)); y < Math.min(h, y1); y++) for (let x = from; x < Math.min(w, x1); x++) area[y * w + x] = 0;
+    }
+  }
+
+  async function letterHere(strip, it, pen, items = []) {
+    const column = it.column || 0;
+    // (a column is narrow and its bubble is not: as far to each side as finds the bubble's own edges)
+    const gx = Math.max(24, Math.round((it.x1 - it.x0) * 0.4), column ? Math.round((it.y1 - it.y0) * 0.6) : 0), gy = Math.max(24, Math.round((it.y1 - it.y0) * 0.4));
+    const rowCount = it.text.split("\n").filter((l) => l.trim()).length;
+    // (alone: no model draws what is refused here, it goes over the art: so a bubble filled to its outline is taken too, by the paper close round its letters)
+    const alone = !!it.alone, flat = (f) => f.plain || (alone && it.kind !== "screen" && f.around >= 0.94);
+    const complete = (f) => flat(f) && (column ? Math.max(f.columns, f.lines) : f.lines) >= Math.min(alone && it.lines && it.lines.length ? it.lines.length : Infinity, rowCount); // (fewer lines than the text has: some are on other paper)
+    // (up, down: how far over and under the item's box the letters and their bubble are looked for)
+    const see = (up, down) => {
+      const r = { x0: Math.max(0, it.x0 - gx), y0: Math.max(0, it.y0 - up), x1: Math.min(strip.width, it.x1 + gx), y1: Math.min(strip.height, it.y1 + down) }, w = r.x1 - r.x0, h = r.y1 - r.y0;
+      const rows = strip.crop(r.y0, r.y1), cv = new OffscreenCanvas(w, h), x = cv.getContext("2d", { willReadFrequently: true });
+      x.drawImage(rows, -r.x0, 0);
+      const before = x.getImageData(0, 0, w, h), box = { x0: it.x0 - r.x0, y0: it.y0 - r.y0, x1: it.x1 - r.x0, y1: it.y1 - r.y0 }, texts = alone ? textNear(it, items, r) : null;
+      let found = letters(before.data, w, h, box, alone ? { others: texts.others, nested: true } : undefined);
+      // (letters that touch art: found by the finder's lines. Not first: what stands beside a column, its furigana, is outside them)
+      if (alone && !complete(found)) found = letters(before.data, w, h, box, { ...texts, nested: true });
+      return { r, w, h, cv, x, before, texts, found };
+    };
+    let seen = see(gy, gy);
+    // (a text longer than the reading's box: its letters go on past what was looked at, one of them cut by its edge and so not taken, and the rest of the old text stayed in the bubble
+    // under the English. Looked at further that way; what is found is used only where it is more, and the bubble closes round it)
+    for (let k = 1, up = gy, down = gy; alone && seen.found.bbox && k <= 3; k++) {
+      const f = seen.found.bbox, size = column || letterSize(seen.found, Math.max(1, rowCount), 0).size, near = size * 2, more = Math.max(size * 4, (it.y1 - it.y0) * 0.6), top = f.y0 < near && seen.r.y0 > 0, foot = f.y1 > seen.h - near && seen.r.y1 < strip.height;
+      if (!top && !foot) break;
+      if (top) up = Math.round(up + more); if (foot) down = Math.round(down + more);
+      const far = see(up, down), g = far.found.bbox;
+      if (!g || !complete(far.found)) break;
+      if (far.found.open) { if (k < 3) continue; break; } // (its foot is further down still)
+      if (g.y1 - g.y0 < f.y1 - f.y0 + size * 0.5) break;
+      seen = far;
+    }
+    const { r, w, h, cv, x, before, texts, found } = seen;
+    if (!complete(found)) return null;
     const { weight, family, caps } = faceOf(it.kind);
     const measure = (t, size) => { pen.font = weight + " " + size + "px " + family; return pen.measureText(t).width; };
     const b = found.bbox, lines = Math.max(1, it.text.split("\n").length);
-    const was = letterSize(found, lines).size; // (about the old letters' size: by a line's height, or by a column's width for text set down the page)
+    const was = letterSize(found, lines, it.column).size; // (about the old letters' size: by a line's height, or by a column's width for text set down the page)
     const text = caps ? it.en.toUpperCase() : it.en, page = pageRows(strip, it);
-    const fitIn = (area, down = 0) => fitPieces(text, (words) => layout(area, w, h, { x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2 + down }, words, measure,
-      { maxSize: was * sizeFor(it, text), minSize: 9, maxWidth: found.open ? Math.max(b.x1 - b.x0, (it.x1 - it.x0)) * 1.15 : Infinity, lines: it.kind === "screen" ? lines : 0 })); // (a screen's rows as many as they were)
+    // (text down the page: the English may be wider than its columns were, as wide as the bubble is; and somewhat smaller in place of over the bubble's edge)
+    const widest = !found.open ? Infinity : Math.max((b.x1 - b.x0) * 1.15, (it.x1 - it.x0) * 1.15, column ? (b.y1 - b.y0) * 1.2 : 0), least = alone && it.kind !== "screen" ? Math.min(was * 0.55, Math.max(11, strip.width * 0.011)) : was * 0.55;
+    const fitIn = (area, down = 0, at = { x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2 }) => fitPieces(text, (words) => layout(area, w, h, { x: at.x, y: at.y + down }, words, measure,
+      { maxSize: was * sizeFor(it, text), minSize: 9, maxWidth: widest, lines: it.kind === "screen" && !column ? lines : 0 })); // (a screen's rows as many as they were)
+    if (alone) halfWay(found.area, w, h, b, texts.others, was);
     let fit = fitIn(found.area);
+    // (columns that stood to one side of their bubble: round the bubble's middle where the English is larger there)
+    if (alone && !found.open && !(fit && fit.size >= was * 0.9)) {
+      const mid = fitIn(found.area, 0, middleOf(found.area, w, h));
+      if (mid && (!fit || mid.size > fit.size * 1.08)) fit = mid;
+    }
     // (where it would leave the page the old text was on: kept to that page, a little further in where that lets it be larger)
     const over = (f) => (f.lines[0].y - f.size + r.y0 < page[0] ? 1 : f.lines[f.lines.length - 1].y + f.size * 0.3 + r.y0 > page[1] ? -1 : 0), off = fit && page ? over(fit) : 0;
     if (off) {
       const on = found.area.map((v, p) => { const y = r.y0 + Math.floor(p / w); return v && y >= page[0] + 2 && y < page[1] - 2 ? 1 : 0; });
-      const kept = [0, 0.6, 1.2].map((k) => fitIn(on, off * k * was)).filter((f) => f && f.size >= was * 0.55).sort((p, q) => q.size - p.size)[0];
+      const kept = [0, 0.6, 1.2].map((k) => fitIn(on, off * k * was)).filter((f) => f && f.size >= least).sort((p, q) => q.size - p.size)[0];
       if (kept) fit = kept;
     }
-    if (!fit || fit.size < was * 0.55) return null; // (far smaller than the old letters: the area is not what it seems)
+    if (!fit || fit.size < least) return null; // (far smaller than the old letters: the area is not what it seems)
     // erase: the paper's colour over the letters
     const after = new ImageData(new Uint8ClampedArray(before.data), w, h), d = after.data;
     // (the letters' soft edges, a JPEG's ringing, are within the ink's tolerance of the paper and not in the mask: left alone they show as a ghost of the old
     // text, so everything near the paper's colour round the letters goes to it)
     const gx0 = Math.max(0, b.x0 - 8), gx1 = Math.min(w, b.x1 + 8), gy0 = Math.max(0, b.y0 - 8), gy1 = Math.min(h, b.y1 + 8);
+    const inside = (p, px, py) => found.area[p] || (px > 1 && found.area[p - 2]) || (px < w - 2 && found.area[p + 2]) || (py > 1 && found.area[p - 2 * w]) || (py < h - 2 && found.area[p + 2 * w]); // (not the art at the corners of an oval bubble)
     for (let p = 0; p < w * h; p++) {
       const px = p % w, py = (p - px) / w;
-      if (found.mask[p] || (px >= gx0 && px < gx1 && py >= gy0 && py < gy1 && near(before.data, p * 4, found.paper, INK))) { d[p * 4] = found.paper[0]; d[p * 4 + 1] = found.paper[1]; d[p * 4 + 2] = found.paper[2]; }
+      if (found.mask[p] || (px >= gx0 && px < gx1 && py >= gy0 && py < gy1 && (found.plain || inside(p, px, py)) && near(before.data, p * 4, found.paper, INK))) { d[p * 4] = found.paper[0]; d[p * 4 + 1] = found.paper[1]; d[p * 4 + 2] = found.paper[2]; }
     }
     x.putImageData(after, 0, 0);
     x.font = weight + " " + fit.size + "px " + family;
@@ -1817,17 +2348,18 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     for (const l of fit.lines) x.fillText(l.text, l.x, l.y);
     // the mask: the pixels that changed and the bubble's inside round the letters, grown by 3 (over its outline's inner edge), so that this piece puts back the
     // whole bubble over an image model's drawing of the rows around it (a phone screen behind a bubble is drawn by the model, the bubble lettered here)
+    // (alone: there is no such drawing, and what else is in the bubble may be another text, taken out by its own piece: only what changed)
     const now = x.getImageData(0, 0, w, h).data, keep = new Uint8Array(w * h);
     const ax = Math.max(12, (b.x1 - b.x0) * 0.2), ay = Math.max(12, (b.y1 - b.y0) * 0.2);
     for (let p = 0; p < w * h; p++) {
       const px = p % w, py = (p - px) / w;
       const changed = now[p * 4] !== before.data[p * 4] || now[p * 4 + 1] !== before.data[p * 4 + 1] || now[p * 4 + 2] !== before.data[p * 4 + 2];
-      if (changed || (found.area[p] && px >= b.x0 - ax && px < b.x1 + ax && py >= b.y0 - ay && py < b.y1 + ay)) keep[p] = 1;
+      if (changed || (!alone && found.area[p] && px >= b.x0 - ax && px < b.x1 + ax && py >= b.y0 - ay && py < b.y1 + ay)) keep[p] = 1;
     }
-    const mask = new OffscreenCanvas(w, h), mx = mask.getContext("2d"), md = mx.createImageData(w, h);
+    const mask = new OffscreenCanvas(w, h), mx = mask.getContext("2d"), md = mx.createImageData(w, h), by = alone ? 0 : 3;
     for (let p = 0; p < w * h; p++) if (keep[p]) {
       const px = p % w, py = (p - px) / w;
-      for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) { const nx = px + dx, ny = py + dy; if (nx >= 0 && ny >= 0 && nx < w && ny < h) md.data[(ny * w + nx) * 4 + 3] = 255; }
+      for (let dy = -by; dy <= by; dy++) for (let dx = -by; dx <= by; dx++) { const nx = px + dx, ny = py + dy; if (nx >= 0 && ny >= 0 && nx < w && ny < h) md.data[(ny * w + nx) * 4 + 3] = 255; }
     }
     mx.putImageData(md, 0, 0);
     return { cy0: r.y0, cy1: r.y1, x0: r.x0, w, bitmap: cv, mask, layer: 1, item: it };
@@ -1893,7 +2425,7 @@ For each give "x0", "y0", "x1", "y1": a tight box round the text itself: left, t
     });
   }
 
-  const api = { PROMPT_PRESETS, promptsFrom, READ_MODEL, DRAW_MODEL, DRAW_QUALITY, READ_BATCH, MIN_DRAW, MAX_RETRIES, splitsAgain, flatRows, gutters, chunks, coreOf, readPrompt, readBody, readItems, tilesOf, detectScale, detectSideOf, detectInput, linesOfTile, mergeLines, findPrompt, findBody, boxesOf, linesIn, blocksOf, lineOrder, claimLines, tagSpots, unclipOf, markedReadBody, readMarked, DETECT_SIZE, sections, partOf, halvesOf, drawBody, drawnOf, letters, letterSize, layout, piecesOf, fitPieces, sizeFor, pageRows, leftFrom, fillMasked, balancedLines, fitBoxText, separateBoxes, changedPixels, roomsOf, letterFallback, letterPatch, Strip, translate, linesOf, pageAt, unreadOf, noPictureWhy, fitDraw, pngRatio, methodsOf };
+  const api = { PROMPT_PRESETS, promptsFrom, READ_MODEL, DRAW_MODEL, DRAW_QUALITY, READ_BATCH, MIN_DRAW, MAX_RETRIES, splitsAgain, flatRows, gutters, chunks, chunksFrom, coreOf, readPrompt, readBody, readItems, tilesOf, detectScale, detectSideOf, detectInput, linesOfTile, mergeLines, findPrompt, findBody, boxesOf, linesIn, blocksOf, lineOrder, claimLines, tagSpots, unclipOf, markedReadBody, readMarked, DETECT_SIZE, sections, partOf, halvesOf, drawBody, drawnOf, letters, letterSize, columnOf, halfWay, layout, piecesOf, fitPieces, sizeFor, pageRows, leftFrom, fillMasked, lookBody, readLooks, lettersOfLook, tiltOf, soundRows, balancedLines, fitBoxText, separateBoxes, changedPixels, roomsOf, letterFallback, letterPatch, Strip, translate, linesOf, pageAt, unreadOf, noPictureWhy, fitDraw, pngRatio, methodsOf };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.ComicTranslate = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

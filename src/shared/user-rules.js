@@ -21,6 +21,12 @@
 //               until a script draws them from a list in the page itself (a Chinese comic CMS's qTcms_S_m_murl_e): the script variable that holds the list
 //               (a string, or a [...] / {...}), whether that string is base64, and what goes before an address in it that starts with "/" (the picture server
 //               the site's script puts there; left out: the page's own site). Read as `images` is, and with it `selector` is not needed
+//     words     { script: "ocr-json", items: "pages", picture: "image", texts: "texts", text: "text", box: "box" }   with a comic's `images` (or scriptPictures) whose bubbles are
+//               empty, their words laid over the pictures by the page: the page's data they are in (<script type="application/json" id="ocr-json">, or a script's variable), the
+//               list of pictures in it (left out: the data is the list), the field of each that names its picture (its address, or its file's name), the list of its texts,
+//               and of each text its words and its box [x, y, width, height] in the picture's own pixels. Optional, when the data says them: style (bold, italic, small,
+//               large), kind (thought, sign, sfx), and the colours fill, back and outline (#rrggbb). They are kept beside the pictures, and the library lays
+//               them over them (picture-words.js); a chapter whose page does not have them is not kept, and says so
 //     junk      elements inside it to drop (optional; script, style, ins and iframe always go)
 //     junkLines ["ADVERTISING", "Read the latest chapters at *"]   lines of the text to drop, by their words: for an ad in a plain paragraph, with nothing to
 //               tell it from the story by; "*" is any words, "#" a number
@@ -737,6 +743,19 @@
       if (prefix) scriptPictures.prefix = prefix;
       if (scriptPictures.name) spec.scriptPictures = scriptPictures;
     }
+    if (raw.words && typeof raw.words === "object") {
+      // the words a page lays over its pictures: where they are in the page's own data (picture-words.js reads them)
+      const words = {};
+      const script = str(raw.words.script);
+      if (/^[\w$-]{1,80}$/.test(script)) words.script = script;
+      else bad("words.script", "The name of the data in the page that has the words, like ocr-json.");
+      for (const [k, needed, example] of [["items", false, "pages"], ["picture", true, "image"], ["texts", true, "texts"], ["text", true, "text"], ["box", true, "box"], ...["style", "kind", "fill", "back", "outline"].map((f) => [f, false, "color.fill"])]) {
+        const field = pathField("words." + k, raw.words[k], needed, example);
+        if (field) words[k] = field;
+      }
+      if (!spec.images && !spec.scriptPictures && !(base && (base.images || base.pictures))) bad("words", "These go with the chapter's pictures: say where those are too.");
+      spec.words = words;
+    }
     if (raw.shown === true && !hasJson) spec.shown = true;
     if (raw.scroll === true && spec.shown && spec.images) spec.scroll = true;
     if (raw.turn !== undefined && raw.turn !== "" && spec.shown && spec.images) {
@@ -1167,7 +1186,7 @@
     const out = [];
     let steps = 60 * 1024 * 1024; // (looked through at most, whatever the scripts are)
     const add = (name, text) => {
-      if (text.length < 60 || text.length > MAX_PAGE_DATA || out.some((x) => x.name === name)) return;
+      if (text.length < (only ? 2 : 60) || text.length > MAX_PAGE_DATA || out.some((x) => x.name === name)) return;
       try {
         const data = JSON.parse(text);
         if (data && typeof data === "object") out.push({ name, data: Array.isArray(data) && /nuxt/i.test(name) ? unpacked(data) : data });
@@ -1419,6 +1438,7 @@
       own.scriptPictures = sp;
       own.picturesFromHtml = (html, url) => picturesInScript(html, sp, url);
     }
+    if (spec.words) own.words = spec.words;
     if (spec.slugSuffix) own.canonical = dropSlugSuffix;
     if (spec.illustrations) own.illustrations = true;
     if (spec.junkLines) own.junkLines = spec.junkLines;
@@ -1781,7 +1801,7 @@
   // Only these fields go in and out of the text: the data a rule is. Never what another file's part adds (addPart: the unrestricted edition's scripts are
   // code, and nobody's pasted text may bring any). The label is the person's own note: read, not handed over. What is pasted is then checked as any rule is
   // (validate).
-  const SHARED = ["host", "selector", "images", "scriptPictures", "shown", "scroll", "turn", "slugSuffix", "illustrations", "junk", "junkLines", "charset", "toc", "parts", "json", "nav", "book", "under", "sections"];
+  const SHARED = ["host", "selector", "images", "scriptPictures", "words", "shown", "scroll", "turn", "slugSuffix", "illustrations", "junk", "junkLines", "charset", "toc", "parts", "json", "nav", "book", "under", "sections"];
   const MAX_SHARED = 50000;
   const IN_SECTION = SHARED.filter((k) => k !== "sections");
   const sharedOf = (raw, keys = SHARED) => Object.fromEntries(keys.filter((k) => raw && raw[k] !== undefined)

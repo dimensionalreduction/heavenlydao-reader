@@ -148,10 +148,11 @@ export async function runModel({ model, prompt, maxTokens = 8000, chars, key, pa
     }
   }
   if (!res.ok) {
-    let msg = "";
-    try { let j = await res.json(); if (Array.isArray(j)) j = j[0] || {}; msg = (j.error && (j.error.message || j.error)) || ""; } catch (e) { /* no message */ }
+    let msg = "", daily = false, upstream = 0;
+    try { let j = await res.json(); if (Array.isArray(j)) j = j[0] || {}; msg = (j.error && (j.error.message || j.error)) || ""; daily = res.status === 429 && /PerDay/i.test(JSON.stringify(j)); upstream = Number(j.upstream) || 0; } catch (e) { /* no message */ }
     const err = new Error(typeof msg === "string" && msg ? msg : "the model's service said " + res.status);
-    err.status = res.status;
+    err.status = upstream >= 500 ? 503 : res.status; // (through the playground: the model behind it is busy)
+    err.daily = daily; // (Google's limit a day: no use asking again in a moment)
     throw err;
   }
   let text = "", usage = null, left = null, tickets = null, leftTickets = null;

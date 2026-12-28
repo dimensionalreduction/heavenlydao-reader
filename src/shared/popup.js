@@ -506,6 +506,11 @@
     return;
   }
   if (rawVar) found.contentChars = Math.max(found.contentChars, MIN_CONTENT_LENGTH);
+  // A site that puts its pictures on the page as it is scrolled (comix.li: 3 of 109 when it opens), with a box for each from the start: how many there will be. Translate finds
+  // the rest itself (comic-host.js wholeOf)
+  const pictureBoxes = (rule && rule.shown && rule.shown.each) || "";
+  found.of = pictureBoxes ? await runInTab(null, (q) => { try { return document.querySelectorAll(q).length; } catch (e) { return 0; } }, [pictureBoxes]).catch(() => 0) : 0;
+  const pictureCount = () => Math.max(found.pictures.length, found.of || 0);
   // A site novel's own page (wtr-lab.com/<lang>/novel/<id>/<slug>) has no rule: what it is comes from the page's own data, as the site's capture reads it (wtr-capture.js),
   // and Import to library reads its details and its list through the site's data (p2p-host.js wtrDetails, wtrChapterList)
   const wtrNovel = hostname === "wtr-lab.com" && /^https:\/\/wtr-lab\.com\/[a-z-]+\/novel\/\d+\/[^/?#]+\/?(?:[?#]|$)/.test(tab.url) ? WtrTerms.parseWtrUrl(tab.url) : null;
@@ -852,7 +857,7 @@
   let saidNo = false; // (the browser's question for this site, asked for Translate ahead, was answered No)
   async function drawChapter() {
     chTitleEl.textContent = pageTitleEl.textContent;
-    $("chWhat").textContent = comic ? "🖼 " + found.pictures.length + (found.pictures.length === 1 ? " picture" : " pictures") : "≡ Text · " + found.words.toLocaleString() + (found.words === 1 ? " word" : " words");
+    $("chWhat").textContent = comic ? "🖼 " + pictureCount() + (pictureCount() === 1 ? " picture" : " pictures") : "≡ Text · " + found.words.toLocaleString() + (found.words === 1 ? " word" : " words");
     const bookUrl = found.bookLink || found.readUrl;
     const chBook = $("chBook");
     chBook.hidden = !bookUrl;
@@ -888,7 +893,7 @@
     const noDevice = (c) => c.kind === "device";
     const jobs = () => {
       if (!comic) return [{ item: "translate", pair: Pay.best("translate", has, noDevice), usd: Math.max(1, (found.words * 5.5 + 500) * 0.0012) * TICKET_USD }];
-      const n = found.pictures.length;
+      const n = pictureCount();
       return [
         { item: "comicFind", pair: Pay.best("comicFind", has), usd: n * USD_A_PICTURE.comicFind },
         { item: "comicRead", pair: Pay.best("comicRead", has, noDevice), usd: n * USD_A_PICTURE.comicRead },
@@ -1012,7 +1017,7 @@
         const n = c && c[s];
         const state = n ? (n.of && n.done >= n.of ? "ok" : n.done > 0 || k === first ? "run" : "wait") : at > i ? "ok" : at === i ? "run" : "wait";
         const lead = state === "run" ? mk("span", { className: "spin" }) : mk("span", { className: "mk " + (state === "ok" ? "ok" : ""), textContent: state === "ok" ? "✓" : "·" });
-        const note = s === "finding" && state === "ok" ? found.pictures.length + " pictures" : n ? (state === "run" && n.of ? n.done + " of " + n.of : "") : state === "run" && comicState.of ? comicState.done + " of " + comicState.of : "";
+        const note = s === "finding" && state === "ok" ? pictureCount() + " pictures" : n ? (state === "run" && n.of ? n.done + " of " + n.of : "") : state === "run" && comicState.of ? comicState.done + " of " + comicState.of : "";
         return mk("div", { className: "row" }, mk("span", { className: "k" }, lead, label), mk("span", { className: "muted", textContent: note }));
       });
       const bar = mk("div", { className: "bar" }, mk("i"));
@@ -1067,7 +1072,7 @@
         again.onclick = () => translate(true);
         // Model output: what the image model drew, as it drew it (no masks, none of the lettering done here), in the page in place of the translation; Show translated brings it back
         // (always there once it is translated: with nothing to show it is dimmed and says why, not left out)
-        const rawWhy = comicState.rawKept ? "" : found.pictures.length > 40 ? "Not kept for a chapter of more than 40 pictures" : "The image model returned no picture for this chapter: every drawing was refused or failed (see the log)";
+        const rawWhy = comicState.rawKept ? "" : pictureCount() > 40 ? "Not kept for a chapter of more than 40 pictures" : "The image model returned no picture for this chapter: every drawing was refused or failed (see the log)";
         const raw = mk("button", { textContent: "Model output", disabled: !comicState.rawKept, title: rawWhy });
         raw.onclick = async () => {
           const r = await ext.runtime.sendMessage({ target: "comic", op: "raw", tabId: tab.id }).catch((e) => ({ error: e.message }));
@@ -1182,11 +1187,14 @@
       }
       // The pictures are often kept on another host than the page (a picture server): the browser has to let the extension read each one. Asked first, while the
       // press still counts (one question for all of them; hosts already allowed are not asked about). Translate ahead: this site's too.
-      const wanted = [...new Set(found.pictures.filter((u) => { try { return !SiteAccess.ALWAYS.test(new URL(u).hostname); } catch (e) { return false; } }).map((u) => SiteAccess.patternOf(u)).filter(Boolean))];
+      // (Servers that let anyone read them, a rule's openPictures, are not asked about. A site whose pictures are found in a background tab of it: the site itself is.)
+      const ownSite = pictureBoxes ? [pagePattern()].filter(Boolean) : [];
+      const askedAbout = rule && rule.openPictures ? [] : found.pictures;
+      const wanted = [...new Set(askedAbout.filter((u) => { try { return !SiteAccess.ALWAYS.test(new URL(u).hostname); } catch (e) { return false; } }).map((u) => SiteAccess.patternOf(u)).filter(Boolean).concat(ownSite))];
       const asking = forAhead && !wanted.includes(forAhead) ? wanted.concat(forAhead) : wanted;
       if (asking.length && !goingOn && !(await askFor(asking, press))) {
         // (refused: the pictures may be allowed from before all the same)
-        const allowed = (await Promise.all(found.pictures.map((u) => SiteAccess.has(u, ext)))).every(Boolean);
+        const allowed = (await Promise.all(askedAbout.concat(ownSite.length ? [tab.url] : []).map((u) => SiteAccess.has(u, ext)))).every(Boolean);
         if (!allowed) {
           comicState = { step: "failed", error: "Allow " + wanted.map(SiteAccess.hostOfPattern).join(", ") + " to load the pictures" };
           paint();
@@ -1195,10 +1203,10 @@
       }
       await pageScript(found.pictures);
       await Promise.resolve(ext.runtime.sendMessage({ type: "lib:wake" })).catch(() => {}); // (Chrome: the offscreen page that does it)
-      comicState = { step: "loading", done: 0, of: found.pictures.length };
+      comicState = { step: "loading", done: 0, of: pictureCount() };
       paint();
       const { devOpenRouter } = await ext.storage.local.get("devOpenRouter"); // (the e2e tests' stand-in: a dev build only, comic-host.js)
-      const r = await ext.runtime.sendMessage({ target: "comic", op: "translate", tabId: tab.id, urls: found.pictures, referer: tab.url, pay, keys, token, rules: modelRules || {}, prompts: comicPrompts || {}, into: "English", openrouter: devOpenRouter || undefined, fresh: !!fresh }).catch((e) => ({ error: e.message }));
+      const r = await ext.runtime.sendMessage({ target: "comic", op: "translate", tabId: tab.id, urls: found.pictures, of: found.of || undefined, referer: tab.url, pay, keys, token, rules: modelRules || {}, prompts: comicPrompts || {}, into: "English", openrouter: devOpenRouter || undefined, fresh: !!fresh }).catch((e) => ({ error: e.message }));
       if (!r || r.error) { comicState = { step: "failed", error: (r && r.error) || "the extension did not answer" }; paint(); return; }
       if (aheadOn) startAhead(); // (the next pages are looked for now, and made one after another once this one is)
     }

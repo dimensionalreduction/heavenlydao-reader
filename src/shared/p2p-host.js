@@ -219,7 +219,8 @@
   // fetched, a few at a time and gently, and its picture taken (the rule's `images`, else the page's one big picture). -> the pictures' addresses, in the pages' order.
   // onProgress(done, all): the pages read so far. A site that says it is asked too fast (429, 503: nhentai.net after 20 pages in a row) is given the time it asks for, else
   // 15 seconds, then 30, 60..., with no page asked meanwhile, and asked more slowly after it (onNote says so).
-  async function galleryPictures(pages, rule, onProgress, onNote) {
+  // early (earlyPictures): told each page's picture as soon as that page is read, so the pictures come while the pages after are still being asked for.
+  async function galleryPictures(pages, rule, onProgress, onNote, early) {
     let holdUntil = 0; // (no page is asked before this)
     let nextStart = 0;
     let slower = 0; // the pause between two pages, once the site has asked for one
@@ -263,6 +264,7 @@
       const html = RawSources.decode(new Uint8Array(await res.arrayBuffer()), res.headers && res.headers.get && res.headers.get("content-type"), rule);
       const urls = pictureOf(new DOMParser().parseFromString(RawSources.stripScripts(html), "text/html"), res.url || u);
       if (!urls.length) throw new Error("no picture on page " + (i + 1) + " of " + pages.length + " (open it once in the browser to pass the site's check)");
+      if (early) early.add(i, urls);
       return urls;
     };
     const got = await ImageChapter.fetchPages(pages, fetchOne, { parallel: 2, gap: PICTURE_GAP_MS, onProgress });
@@ -343,6 +345,7 @@
   async function listAround(url) {
     const rule = RawSources.ruleFor(url);
     if (!rule || rule.readOwn || rule.fromHtml) return null; // (a rule that reads a chapter itself)
+    if (rule.toc && rule.toc.once) return null; // (a list of one upload of each chapter: a next chapter that is not in it is another group's upload of the next one)
     const l = await listRows(url);
     if (!l || (unlistedMissed.get(l.key) || 0) >= 3) return null;
     const ctx = listContext(l.chapters, url);
@@ -410,13 +413,15 @@
   // (the rule says where they are) comes back as { text: "", urls, next } instead (and again(): the pictures found anew, for a list in the page's script whose
   // pictures did not come). onProgress(done, all): a gallery's pages read so far (galleryPictures). onNote(text): what is going on.
   // list: the chapter's place in the novel's chapter list (listAround): the pages after it that the list does not have are more of it (unlistedPages).
-  async function readChapter(res, address, onProgress, onNote, list) {
+  // early: a gallery's pictures fetched beside its pages (earlyPictures).
+  async function readChapter(res, address, onProgress, onNote, list, early) {
     const parts = [];
     const illustrations = []; // the addresses of the pictures between the paragraphs (a rule with illustrations), numbered in the text as ImageChapter.mark
     const page = res.url; // the chapter's first page: the Referer its pictures are asked for with
     let next = null; // the next chapter, from the last part's own link
     let pics = null; // a chapter of pictures over more pages (a rule with parts): the pictures of its pages so far
     let missing = null; // a chapter the list is missing, which the next link leads to (unlistedPages)
+    let laid = null; // the words laid over the pictures (a rule with words)
     let url = res.url;
     const rule = RawSources.ruleFor(address || url);
     if (!rule) throw new Error("the source is " + (RawSources.hostOf(url) || "unknown") + ", which this extension cannot read yet");
@@ -442,8 +447,14 @@
       const doc = new DOMParser().parseFromString(RawSources.stripScripts(html), "text/html");
       // a book of one chapter, a picture on each of its pages: this is the book's page, and its links lead to them
       const gallery = n === 0 && rule.toc && typeof rule.toc.galleryPages === "function" ? rule.toc.galleryPages(doc, url) : [];
-      if (gallery.length) return { text: "", urls: await galleryPictures(gallery, rule, onProgress, onNote), next: null, page };
+      if (gallery.length) {
+        if (early) early.begin(gallery.length, page);
+        return { text: "", urls: await galleryPictures(gallery, rule, onProgress, onNote, early), next: null, page };
+      }
       const scripted = typeof rule.picturesFromHtml === "function";
+      // (the words the site lays over its pictures, picture-words.js: none of the chapter is kept when they were not found)
+      if (rule.words && !laid) laid = PictureWords.over(rule.words, rule.junkLines);
+      const comic = (read) => { if (laid) laid.check(read.urls); return laid ? { ...read, words: laid } : read; };
       if (rule.images || rule.pictures || scripted || !rule.selector) { // a chapter that is pictures: their addresses, in order (savePictures fetches them)
         // the rule's own <img> elements first, else the list in the page's script (rule.scriptPictures, a page whose script draws them), else the list in the page's
         // own data (an Astro page: ImageChapter.urlsFromProps); a rule with neither a text selector nor pictures' selector (only a chapter list saved) reads such a page too
@@ -457,6 +468,7 @@
           listed = true;
         }
         if (!urls.length) urls = ImageChapter.urlsFromProps(doc, url);
+        if (laid) laid.add(html, urls);
         const pageUrl = url;
         const again = listed ? () => picturesAgain(html, pageUrl, rule.scriptPictures, onNote) : undefined;
         // the chapter's last page: then the pages after it that the list does not have, before its next chapter (a site whose pages' addresses say nothing)
@@ -464,7 +476,9 @@
           let x = rule.images ? ImageChapter.urlsOf(d, rule.images, u) : [];
           const y = scripted ? rule.picturesFromHtml(h, u) : [];
           if (y.length > x.length) x = y;
-          return x.length ? x : ImageChapter.urlsFromProps(d, u);
+          if (!x.length) x = ImageChapter.urlsFromProps(d, u);
+          if (laid) laid.add(h, x);
+          return x;
         };
         const finish = async (all, d, u, extra) => {
           const nxt = RawSources.nextChapter(d, u);
@@ -473,9 +487,9 @@
               const got = picturesOn(d2, u2, h2).filter((x) => !all.includes(x));
               return got.length ? got : null;
             });
-            if (more) return { text: "", urls: [...all, ...more.pages.flat()].slice(0, ImageChapter.MAX_PAGES), next: more.next, page, missing: more.missing };
+            if (more) return comic({ text: "", urls: [...all, ...more.pages.flat()].slice(0, ImageChapter.MAX_PAGES), next: more.next, page, missing: more.missing });
           }
-          return { text: "", urls: all, next: nxt, page, ...extra };
+          return comic({ text: "", urls: all, next: nxt, page, ...extra });
         };
         if (pics) {
           // a later page of the chapter: its pictures after the others, until a page with none new (the last page again) or none at all
@@ -486,7 +500,7 @@
           await turn();
           res = await fetchChapterPage(more);
           url = res.url || more;
-          if (!res.ok) return { text: "", urls: pics, next: null, page };
+          if (!res.ok) return comic({ text: "", urls: pics, next: null, page });
           continue;
         }
         const more = urls.length ? RawSources.nextPart(doc, url, rule, page) : null;
@@ -495,7 +509,7 @@
           await turn();
           res = await fetchChapterPage(more);
           url = res.url || more;
-          if (!res.ok) return { text: "", urls: pics, next: RawSources.nextChapter(doc, pageUrl), page };
+          if (!res.ok) return comic({ text: "", urls: pics, next: RawSources.nextChapter(doc, pageUrl), page });
           continue;
         }
         if (urls.length) return finish(urls, doc, url, { again });
@@ -504,7 +518,10 @@
         if (scripted) {
           // the list its rule names is not in the page: the site lists the pictures another way now. Found again in the chapter's own tab
           const found = await picturesAgain(html, url, rule.scriptPictures, onNote);
-          if (found.urls.length) return { text: "", urls: found.urls, next: RawSources.nextChapter(doc, url), page };
+          if (found.urls.length) {
+            if (laid) laid.add(html, found.urls);
+            return comic({ text: "", urls: found.urls, next: RawSources.nextChapter(doc, url), page });
+          }
           throw new Error(changed(rule.scriptPictures, found.why));
         }
         if ((rule.images || rule.pictures) && !rule.textToo) throw new Error("no pictures on the page (open it once in the browser to pass the site's check)");
@@ -562,7 +579,10 @@
       res = await fetchChapterPage(part);
       url = res.url || part;
     }
-    if (pics) return { text: "", urls: pics, next: null, page }; // (more pages than MAX_PARTS)
+    if (pics) { // (more pages than MAX_PARTS)
+      if (laid) laid.check(pics);
+      return { text: "", urls: pics, next: null, page, ...(laid ? { words: laid } : {}) };
+    }
     return { text: parts.join("\n"), next, illustrations, page, missing };
   }
 
@@ -1156,12 +1176,29 @@
       const comic = have.model === "images";
       const n = pictures && (comic || /\u27e6image:\d+\u27e7/.test(have.translated)) ? ((await pictures.info(key).catch(() => null)) || { pages: 0 }).pages : 0;
       const pages = [];
-      for (let i = 0; i < n; i++) pages.push(await pictures.page(key, i));
+      for (let i = 0; i < n; i++) pages.push(await lettered(await pictures.page(key, i)));
       if (comic ? n && pages.every(Boolean) : true) return { text: comic ? "" : have.translated, pages: pages.every(Boolean) ? pages : [], comic };
     }
     await turn();
-    const read = await readChapter(await fetchChapter(url), url, (done, all) => note("pages " + done + " of " + all), note, linkAround(url));
-    if (read.urls) return { text: "", pages: await comicPictures(read, (urls) => getPictures(key, urls, read.page, note)), comic: true };
+    const early = earlyPictures(key, false);
+    try {
+      const read = await readChapter(await fetchChapter(url), url, (done, all) => note("pages " + done + " of " + all), note, linkAround(url), early).catch((e) => { early.stop(); throw e; });
+      if (read.urls) return { text: "", pages: await comicPictures(read, (urls) => getPictures(key, urls, read.page, note, early, undefined, read.words).then((all) => letteredAll(all, note))), comic: true };
+      return await looseText(read, key, url, note);
+    } finally {
+      early.release();
+    }
+  }
+  // (a book has the pictures alone: the words its site lays over them are lettered on)
+  async function letteredAll(all, note) {
+    const out = [];
+    for (const page of all) {
+      if (page.words) note("lettering picture " + (out.length + 1) + " of " + all.length);
+      out.push(await lettered(page));
+    }
+    return out;
+  }
+  async function looseText(read, key, url, note) {
     // (the pictures between a text chapter's paragraphs: the text goes on without them when they don't come)
     const pages = read.illustrations && read.illustrations.length ? await getPictures(key, read.illustrations, read.page, note).catch((e) => { log("the chapter's pictures not fetched", url, e && e.message); return []; }) : [];
     return { text: read.text, pages, comic: false };
@@ -1223,43 +1260,155 @@
   const PICTURE_GAP_MS = 1000;
   const PICTURE_MS = 45 * 1000; // (a picture that has not come in this long is asked for again)
   const PARTIAL_MS = 15 * 60 * 1000;
-  const partialPictures = new Map(); // chapter key -> { urls, pages (holes for the ones missing), at }
-  async function savePictures(key, urls, meta, referer) {
+  const partialPictures = new Map(); // chapter key -> { byUrl: the pictures it got (address -> picture), at }
+  const keptPictures = (key) => { const kept = partialPictures.get(key); return kept && Date.now() - kept.at < PARTIAL_MS ? kept.byUrl : new Map(); };
+  function keepPartial(key, byUrl) {
+    if (!byUrl.size) return;
+    partialPictures.set(key, { byUrl, at: Date.now() });
+    while (partialPictures.size > 3) partialPictures.delete(partialPictures.keys().next().value);
+  }
+
+  // The pictures of the chapters being fetched for the library, so that its page shows and translates the first ones while the rest are still on their way
+  // (answerPictures "coming" and "came"; docs/COMICS.md "Translated while it downloads"): chapter key -> { of: how many there will be, pages, limit: the first place
+  // whose picture is not certain yet, waiting }
+  const comingIn = new Map();
+  const COMING_WAIT_MS = 20 * 1000; // (a question is held this long for the next picture: nothing on the page has to run on a timer)
+  const coming = {
+    count(c) { let n = 0; while (n < c.limit && c.pages[n]) n++; return n; }, // (how many are here from the first one on)
+    tell(c) { for (const f of c.waiting.splice(0)) f(); },
+    begin(key, of, words) {
+      const was = comingIn.get(key);
+      const c = { of, words, pages: was ? was.pages.slice(0, coming.count(was)) : [], limit: Infinity, waiting: was ? was.waiting : [] };
+      comingIn.set(key, c);
+      coming.tell(c);
+    },
+    put(key, i, page) { const c = comingIn.get(key); if (c && !c.pages[i]) { c.pages[i] = page; coming.tell(c); } },
+    unsure(key, i) { const c = comingIn.get(key); if (c) c.limit = Math.min(c.limit, i); },
+    end(key) { const c = comingIn.get(key); comingIn.delete(key); if (c) coming.tell(c); },
+    // -> { of, n, words? } as soon as more than `had` are here, or a while later; null: none are being fetched (any more). words: as the store's info
+    async ask(key, had) {
+      const until = Date.now() + COMING_WAIT_MS;
+      for (;;) {
+        const c = comingIn.get(key);
+        if (!c) return null;
+        const n = coming.count(c), left = until - Date.now();
+        if (n > had || left <= 0) return { of: c.of, n, ...(c.words ? { words: c.words } : {}) };
+        await new Promise((go) => { c.waiting.push(go); setTimeout(go, left); });
+      }
+    },
+    page(key, i) { const c = comingIn.get(key); return (c && i < coming.count(c) && c.pages[i]) || null; }
+  };
+
+  // One picture of a chapter. n: how many it has; sum: { bytes } of the chapter so far.
+  // open: from a server that lets anyone read it (a rule's openPictures): asked for without cookies, and with no question to the browser about that server
+  async function fetchPicture(url, i, n, sum, open) {
+    // (each picture given PICTURE_MS, its bytes too: a server that holds a request open fails it, and fetchPages asks again, rather than the chapter waiting forever)
+    const timeout = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(PICTURE_MS) : undefined;
+    const late = (e) => (timeout && timeout.aborted ? new Error("picture " + (i + 1) + " of " + n + " did not come in " + PICTURE_MS / 1000 + " seconds") : e);
+    const res = await (open ? globalThis.fetch(url, { credentials: "omit", signal: timeout }) : fetchSite(url, { credentials: "include", signal: timeout })).catch((e) => { throw late(e); });
+    if (!res.ok) throw Object.assign(new Error(said(res) + " for picture " + (i + 1) + " of " + n), { fatal: res.status === 404 || res.status === 410, status: res.status });
+    const bytes = new Uint8Array(await res.arrayBuffer().catch((e) => { throw late(e); }));
+    const type = ImageChapter.kindOf(bytes);
+    if (!type) throw new Error("picture " + (i + 1) + " is not a picture (open the chapter on its site once in this browser to pass the site's check)");
+    if (bytes.length > ImageChapter.MAX_PAGE_BYTES || (sum.bytes += bytes.length) > ImageChapter.MAX_BUNDLE_BYTES) throw Object.assign(new Error("this chapter's pictures are too big to keep"), { fatal: true });
+    const page = await ImageChapter.squeeze(bytes, type);
+    if (!page.w) Object.assign(page, ImageChapter.sizeOf(page.bytes, page.type) || {}); // (its size goes in the manifest: the reader lays the picture out before it loads)
+    const sent = ImageChapter.sizeOf(bytes, type);
+    if (sent && page.w && sent.w !== page.w) page.scaled = page.w / sent.w; // (made smaller: so are the boxes of the words over it)
+    return page;
+  }
+  // A picture with the texts its site lays over it beside it (words: read.words, picture-words.js), and one with them lettered on, for whoever wants the picture alone
+  const withWords = (page, url, words) => {
+    const texts = page && words && !page.words ? words.of(url) : [];
+    return texts.length ? { ...page, words: PictureWords.kept(texts, page.scaled) } : page;
+  };
+  const lettered = (page) => (page && page.words && page.words.length ? PictureWords.letter(page.bytes, page.type, page.words) : Promise.resolve(page));
+  // The site's rule, for the page its pictures are on, says anyone may read them and that they are refused with that page as Referer (openPictures)
+  const openFor = (page) => !!(RawSources.ruleFor(page || "") || {}).openPictures;
+  const useReferer = (urls, referer) => (typeof Referer !== "undefined" && !openFor(referer) ? Referer.use(urls, referer || "").catch(() => () => {}) : Promise.resolve(() => {})); // (the page they are shown on, as a browser sends it)
+
+  // A gallery's pictures (a page of its own each), fetched while its pages are still being read: PICTURE_GAP_MS apart and up to 3 at once, as getPictures', which then finds
+  // them here. Pages first and pictures after took a chapter of 37 pictures 174 s, 74 of them only the pauses of the two (2026-12-28). One that fails is left to getPictures,
+  // which tries it again. Only from a server that is not the pages' own (that one is not asked for more at a time than before). show: the library's page is given them as
+  // they come.
+  function earlyPictures(key, show) {
+    const byUrl = new Map(keptPictures(key)), going = new Map(), sum = { bytes: 0 }, firstAt = new Map();
+    const queue = [], referers = new Map(); // (a server -> its Referer, set once)
+    const serverOf = (u) => { try { return new URL(u).host; } catch (e) { return ""; } };
+    let of = 0, referer = "", running = 0, nextAt = 0, over = false;
+    const put = (i, page) => { if (show) coming.put(key, i, page); };
+    const pump = () => {
+      while (!over && running < 3 && queue.length) {
+        const { i, url, go } = queue.shift();
+        running++;
+        (async () => {
+          const at = Math.max(Date.now(), nextAt);
+          nextAt = at + PICTURE_GAP_MS;
+          if (at > Date.now()) await sleep(at - Date.now());
+          if (over) return null;
+          if (!referers.has(serverOf(url))) referers.set(serverOf(url), useReferer([url], referer));
+          await referers.get(serverOf(url));
+          const page = await fetchPicture(url, i, of, sum, openFor(referer));
+          byUrl.set(url, page);
+          put(i, page);
+          return page;
+        })().catch((e) => {
+          log("a picture asked for early did not come", url, e && e.message);
+          if (e && (e.status === 429 || e.status === 503)) nextAt = Math.max(nextAt, Date.now() + 15000); // (asked too fast)
+          return null;
+        }).then((page) => { running--; go(page); pump(); });
+      }
+    };
+    return {
+      begin(n, page) { of = n; referer = page; if (show) coming.begin(key, n); },
+      add(i, urls) {
+        // (a page's place is its picture's only while every page has one of its own: from one that has two, or another's, on, the places are not known before the last page)
+        const url = urls[0], twice = firstAt.has(url);
+        if (show && (urls.length > 1 || twice)) coming.unsure(key, Math.min(i, twice ? firstAt.get(url) : i));
+        for (const u of urls) if (!firstAt.has(u)) firstAt.set(u, i);
+        if (twice) return;
+        if (byUrl.has(url)) return put(i, byUrl.get(url));
+        if (serverOf(url) === serverOf(referer)) return;
+        going.set(url, new Promise((go) => { queue.push({ i, url, go }); }));
+        pump();
+      },
+      here: (url) => byUrl.get(url),
+      wait: (url) => going.get(url) || Promise.resolve(null),
+      // the pages are not all read (a failure): none is asked for any more, and what came is kept for the next try
+      stop() { over = true; for (const q of queue.splice(0)) q.go(null); keepPartial(key, byUrl); },
+      release() { for (const [k, set] of referers) { referers.delete(k); set.then((free) => free()); } }
+    };
+  }
+
+  // early: a comic's chapter, with the pictures of it here already: the library's page is given each as it comes (coming; saveOriginal ends it)
+  async function savePictures(key, urls, meta, referer, early, words) {
     if (!pictures) throw new Error("pictures cannot be kept on this device");
-    const pages = await getPictures(key, urls, referer, (text) => report(key, "downloading", meta, undefined, undefined, text));
+    if (early) coming.begin(key, urls.length, words && PictureWords.said(urls.flatMap(words.of)));
+    const pages = await getPictures(key, urls, referer, (text) => report(key, "downloading", meta, undefined, undefined, text), early, early ? (i, page) => coming.put(key, i, page) : undefined, words);
     report(key, "downloading", meta, undefined, undefined, "keeping " + pages.length + " pictures");
     const bundle = ImageChapter.packBundle({ key, title: meta.pageTitle }, pages);
     const made = await pictures.put(key, bundle);
     await keepWithinLimit(key);
     return { count: made.pages };
   }
-  // The pictures themselves, in memory: [{ bytes, type, w, h }]. onNote(text): how far it is.
-  async function getPictures(key, urls, referer, onNote) {
-    const kept = partialPictures.get(key);
-    const have = kept && Date.now() - kept.at < PARTIAL_MS && kept.urls.join("\n") === urls.join("\n") ? kept.pages : [];
-    let total = have.reduce((n, p) => n + (p ? p.bytes.length : 0), 0);
-    const fetchOne = async (url, i) => {
-      // (each picture given PICTURE_MS, its bytes too: a server that holds a request open fails it, and fetchPages asks again, rather than the chapter waiting forever)
-      const timeout = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(PICTURE_MS) : undefined;
-      const late = (e) => (timeout && timeout.aborted ? new Error("picture " + (i + 1) + " of " + urls.length + " did not come in " + PICTURE_MS / 1000 + " seconds") : e);
-      const res = await fetchSite(url, { credentials: "include", signal: timeout }).catch((e) => { throw late(e); });
-      if (!res.ok) throw Object.assign(new Error(said(res) + " for picture " + (i + 1) + " of " + urls.length), { fatal: res.status === 404 || res.status === 410 });
-      const bytes = new Uint8Array(await res.arrayBuffer().catch((e) => { throw late(e); }));
-      const type = ImageChapter.kindOf(bytes);
-      if (!type) throw new Error("picture " + (i + 1) + " is not a picture (open the chapter on its site once in this browser to pass the site's check)");
-      if (bytes.length > ImageChapter.MAX_PAGE_BYTES || (total += bytes.length) > ImageChapter.MAX_BUNDLE_BYTES) throw Object.assign(new Error("this chapter's pictures are too big to keep"), { fatal: true });
-      const page = await ImageChapter.squeeze(bytes, type);
-      if (!page.w) Object.assign(page, ImageChapter.sizeOf(page.bytes, page.type) || {}); // (its size goes in the manifest: the reader lays the picture out before it loads)
-      return page;
-    };
+  // The pictures themselves, in memory: [{ bytes, type, w, h }]. onNote(text): how far it is. early: the ones fetched already, or on their way (earlyPictures).
+  // onPage(i, page): each as it comes. words: the ones the site lays over them (read.words), kept beside them (withWords).
+  async function getPictures(key, urls, referer, onNote, early, onPage, words) {
+    const kept = keptPictures(key);
+    const have = urls.map((u) => withWords((early && early.here(u)) || kept.get(u), u, words));
+    const sum = { bytes: have.reduce((n, p) => n + (p ? p.bytes.length : 0), 0) };
+    const give = (i, page) => { if (onPage) onPage(i, page); return page; };
+    have.forEach((p, i) => { if (p) give(i, p); });
+    const fetchOne = async (url, i) => give(i, withWords((early && (await early.wait(url))) || (await fetchPicture(url, i, urls.length, sum, openFor(referer))), url, words));
     let pages;
-    const release = typeof Referer !== "undefined" ? await Referer.use(urls, referer || "").catch(() => () => {}) : () => {}; // (the page they are shown on, as a browser sends it)
+    const release = await useReferer(urls, referer);
     try {
       pages = await ImageChapter.fetchPages(urls, fetchOne, { have, gap: PICTURE_GAP_MS, onProgress: (done, all) => onNote("pictures " + done + " of " + all) });
     } catch (e) {
       if (e && e.partial) {
-        partialPictures.set(key, { urls, pages: e.partial, at: Date.now() });
-        while (partialPictures.size > 3) partialPictures.delete(partialPictures.keys().next().value);
+        const byUrl = new Map(kept);
+        e.partial.forEach((p, i) => { if (p) byUrl.set(urls[i], p); });
+        keepPartial(key, byUrl);
         const got = e.partial.filter(Boolean).length;
         e.message += " (" + got + " of " + urls.length + " pictures fetched; asking again carries on from there)";
       }
@@ -1327,7 +1476,9 @@
   globalThis.P2PHostComic = { save: saveComic, saveText };
 
   // The library site's tab beside this extension reads a chapter's pictures from here (site-bridge.js, target "img"): info -> { pages, size } or null,
-  // page(key, i) -> { b64, type }. One picture a message.
+  // page(key, i, "words") -> { b64, type, words? }. One picture a message. While the chapter is still being fetched: coming(key, had) -> { of, n } once more than `had` are here
+  // (null: it is not being fetched), came(key, i, "words") -> one of them. A page that does not ask for the "words" laid over a picture (one from before 2026-12-28)
+  // gets the picture with them lettered on: never an empty bubble.
   async function answerPictures(op, args) {
     const key = String(args[0] || "");
     if (!pictures || !P2PCore.kindOf(key)) return null;
@@ -1340,11 +1491,15 @@
       const kept = await pictures.pin(key, on);
       return { pinned: kept ? on : false };
     }
-    if (op === "page") {
-      const i = Math.floor(Number(args[1]));
-      const page = await pictures.page(key, i);
-      return page ? { b64: ImageChapter.toB64(page.bytes), type: page.type, ...(page.w ? { w: page.w, h: page.h } : {}) } : null;
-    }
+    const beside = args[2] === "words";
+    const sent = async (kept) => {
+      const page = beside ? kept : await lettered(kept);
+      return page ? { b64: ImageChapter.toB64(page.bytes), type: page.type, ...(page.w ? { w: page.w, h: page.h } : {}), ...(page.words ? { words: page.words } : {}) } : null;
+    };
+    if (op === "page") return sent(await pictures.page(key, Math.floor(Number(args[1]))));
+    // the chapter being fetched now: how many of its pictures are here (coming.ask), and one of those
+    if (op === "coming") return coming.ask(key, Math.max(0, Math.floor(Number(args[1])) || 0));
+    if (op === "came") return sent(coming.page(key, Math.floor(Number(args[1]))));
     throw new Error("unknown call");
   }
 
@@ -1396,11 +1551,17 @@
         report(key, "downloading", meta);
         const note = (text) => report(key, "downloading", meta, undefined, undefined, text);
         const list = await listAround(baseUrl).catch(() => null); // (the chapter's place in the novel's list: its pages the list does not have)
-        const read = await readChapter(await fetchChapter(baseUrl), baseUrl, (done, all) => note("pages " + done + " of " + all), note, list);
-        let made = { count: 0 };
-        if (read.urls) made = await comicPictures(read, (urls) => savePictures(key, urls, meta, read.page));
+        const early = pictures ? earlyPictures(key, true) : undefined;
+        let read, made = { count: 0 };
+        try {
+          read = await readChapter(await fetchChapter(baseUrl), baseUrl, (done, all) => note("pages " + done + " of " + all), note, list, early).catch((e) => { if (early) early.stop(); throw e; });
+          if (read.urls) made = await comicPictures(read, (urls) => savePictures(key, urls, meta, read.page, early, read.words));
+        } finally {
+          if (early) early.release();
+          coming.end(key); // (all kept now, or the chapter failed: the page that shows them asks for the kept ones)
+        }
         // a text chapter's pictures (a rule with illustrations): kept as a bundle under this key; the text is kept whether or not they come (the reader says which is missing)
-        else if (read.illustrations && read.illustrations.length) made = (await savePictures(key, read.illustrations, meta, read.page).catch((e) => log("the chapter's pictures not kept", key, e && e.message))) || made;
+        if (!read.urls && read.illustrations && read.illustrations.length) made = (await savePictures(key, read.illustrations, meta, read.page).catch((e) => log("the chapter's pictures not kept", key, e && e.message))) || made;
         entry = { translated: read.urls ? made.count + " pictures" : read.text, suggestions: [], savedAt: Date.now(), model: read.urls ? "images" : "original", pageTitle: meta.pageTitle, novelName: meta.novelName, next: read.next || undefined };
         await store.setTranslation(key, entry);
         // (a chapter the site's list skips, that this one's next link leads to: added to the list, so it is fetched too)
